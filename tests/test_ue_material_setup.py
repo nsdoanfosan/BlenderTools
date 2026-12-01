@@ -2902,6 +2902,97 @@ class TestRuntimeTolerantMaterialProcess(unittest.TestCase):
         self.assertEqual(self.runtime.import_tasks, [])
         self.assertNotIn(target_path, self.runtime.save_calls)
 
+    def test_canonical_prop_rebinds_changed_texture_without_clearing_missing_role(self):
+        class LayerInstance(FakeMaterialInstanceConstant):
+            pass
+
+        class TextureRef:
+            def __init__(self, path):
+                self.path = path
+
+            def get_path_name(self):
+                return self.path
+
+        preset = dict(self.module.MASTER_PRESETS["prop"], key="prop")
+        mi_path = preset["mi_folder"] + "/MI_Test"
+        myi_path = preset["layer_instance_folder"] + "/MYI_Test"
+        old_normal = FakeTextureParameterValue("Normal", TextureRef("/Game/Old/T_Normal"))
+        manual_opacity = FakeTextureParameterValue(
+            "Opacity Map", TextureRef("/Game/Artist/T_Opacity"), "LAYER_PARAMETER", 0
+        )
+        layer = LayerInstance(
+            myi_path,
+            parent=FakeMaterialInstanceConstant(preset["layer_parent"]),
+            texture_parameter_values=[
+                FakeTextureParameterValue("Albedo", TextureRef("/Game/Old/T_Albedo")),
+                old_normal,
+            ],
+        )
+        mi = FakeMaterialInstanceConstant(
+            mi_path, FakeMaterialInstanceConstant(preset["master"]), [manual_opacity]
+        )
+        self.runtime.assets.update({mi_path: mi, myi_path: layer})
+        self.runtime.unreal_module.MaterialFunctionMaterialLayerInstance = LayerInstance
+        self.runtime.unreal_module.MaterialEditingLibrary.update_material_function = lambda asset: None
+        calls = []
+
+        class Helper:
+            def dump_material_layers(self, path):
+                return True, json.dumps({
+                    "has_layers": True,
+                    "layers": [{"index": 0, "enabled": True, "path": myi_path}],
+                })
+
+            def create_or_update_material_layer_instance(self, parent, layer_path, updates,
+                                                         scalars, vectors, clear, save):
+                calls.append((parent, layer_path, updates, scalars, vectors, clear, save))
+                layer.texture_parameter_values = [
+                    FakeTextureParameterValue(value.parameter_info.name, TextureRef(updates[value.parameter_info.name]))
+                    if value.parameter_info.name in updates else value
+                    for value in layer.texture_parameter_values
+                ]
+                return True, json.dumps({"ok": True, "created": False}), []
+
+            def save_asset_package_without_thumbnail(self, asset):
+                return True
+
+        self.runtime.unreal_module.CodexMaterialToolsLibrary = Helper()
+        checkout_paths = []
+        self.module._checkout_material_assets_if_needed = lambda paths: checkout_paths.extend(paths)
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "T_Test_Color.png"
+            source_path.write_bytes(b"new albedo bytes")
+            entry = {
+                "name": "M_Test", "slot_index": 0,
+                "layers": [{"index": 0, "textures": [
+                    {"param": "Albedo", "asset_name": "T_Test_Color", "file": str(source_path)},
+                    {"param": "Normal", "asset_name": "T_Test_Normal", "file": str(source_path)},
+                    {"param": "Opacity Map", "asset_name": "T_Test_Opacity", "file": str(source_path)},
+                ]}],
+            }
+            paths = {"Albedo": "/Game/texture/T_Test_Color", "Normal": None,
+                     "Opacity Map": "/Game/texture/T_Test_Opacity"}
+            self.module._import_texture = lambda _file, _asset, role, *args, **kwargs: paths[role]
+            self.configure_process({"materials": [entry]}, preset)
+
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            self.assertEqual([call[2] for call in calls], [{"Albedo": paths["Albedo"]}])
+            self.assertEqual(calls[0][3:7], ({}, {}, False, True))
+            self.assertEqual(checkout_paths, [mi_path, myi_path])
+            self.assertIs(layer.texture_parameter_values[1], old_normal)
+            self.assertEqual(mi.texture_parameter_values, [manual_opacity])
+            self.assertTrue(any(
+                "Normal texture could not be verified" in warning
+                and str(source_path) in warning
+                and "previous binding retained: /Game/Old/T_Normal" in warning
+                for warning in self.runtime.warnings
+            ))
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            entry["material_instance_ownership"] = "artist"
+            paths["Albedo"] = "/Game/texture/T_Artist_Should_Stay"
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            self.assertEqual(len(calls), 1)
+
     def test_existing_generated_mi_reimports_changed_texture_without_material_mutation(
         self,
     ):
