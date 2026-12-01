@@ -4136,6 +4136,128 @@ def _call_set_material_instance_background_layer(helper, mi, layer_asset):
     return (changed if verified is None else verified), errors
 
 
+def _refresh_generated_prop_layer_textures(mi, mat_base, layer_maps, preset, entry):
+    """Refresh verified sidecar roles on the canonical generated prop pair only."""
+    ownership = entry.get("material_instance_ownership") or entry.get("material_ownership")
+    if (
+        preset.get("key") != "prop"
+        or preset.get("assignment") != "material_layer_instance"
+        or ownership
+        or _entry_target_material_path(entry)
+    ):
+        return False
+
+    layer_path = _layer_instance_path(mat_base, preset, {})
+    parent_layer = _layer_parent_path(preset, {})
+    if (
+        not layer_path or not parent_layer
+        or _layer_instance_path(mat_base, preset, entry) != layer_path
+        or _layer_parent_path(preset, entry) != parent_layer
+    ):
+        return False
+
+    def package_path(asset):
+        return asset.get_path_name().split(".", 1)[0] if asset is not None else ""
+
+    expected_mi = f"{preset['mi_folder'].rstrip('/')}/MI_{mat_base}"
+    if (
+        package_path(mi) != expected_mi
+        or package_path(mi.get_editor_property("parent")) != preset.get("master")
+    ):
+        return False
+
+    requested = _first_layer_textures(layer_maps)
+    remap = _layer_texture_remap(preset, {})
+    declarations = {
+        item["param"]: item
+        for layer in _entry_layers(entry, preset) if int(layer.get("index", 0)) == 0
+        for item in layer.get("textures", [])
+        if item.get("param") in remap
+    }
+    if not declarations:
+        return False
+
+    helper = getattr(unreal, "CodexMaterialToolsLibrary", None)
+    if not all(callable(getattr(helper, name, None)) for name in (
+        "dump_material_layers", "create_or_update_material_layer_instance",
+        "save_asset_package_without_thumbnail",
+    )):
+        return False
+    try:
+        returned_ok, report_text, errors = _unreal_helper_result_parts(
+            helper.dump_material_layers(mi.get_path_name())
+        )
+        report = json.loads(report_text)
+        if errors or not report.get("ok", returned_ok):
+            return False
+        background = next((row for row in report.get("layers", []) if row.get("index") == 0), {})
+        background_path = str(background.get("path") or "").split(".", 1)[0]
+        if not background.get("enabled") or background_path != layer_path:
+            return False
+
+        layer_asset = unreal.load_asset(layer_path)
+        if not isinstance(layer_asset, unreal.MaterialFunctionMaterialLayerInstance):
+            return False
+        if package_path(layer_asset.get_editor_property("parent")) != parent_layer:
+            return False
+        protected_roles = {
+            name for name, association, index in (
+                _texture_parameter_binding(value)
+                for value in mi.get_editor_property("texture_parameter_values")
+            )
+            if association == "GLOBAL_PARAMETER" or (association == "LAYER_PARAMETER" and index == 0)
+        }
+        current = {
+            name: package_path(value.get_editor_property("parameter_value"))
+            for value in layer_asset.get_editor_property("texture_parameter_values")
+            for name, association, index in [_texture_parameter_binding(value)]
+            if association == "GLOBAL_PARAMETER" and index == -1
+        }
+    except Exception as exc:
+        _warn(f"  existing MYI bindings could not be verified: {layer_path} ({exc})")
+        return False
+    updates = {}
+    for role, declaration in declarations.items():
+        name = remap[role]
+        texture_path = requested.get(role)
+        source = declaration.get("file")
+        if not texture_path or not source or not os.path.isfile(source):
+            _warn(
+                f"  {layer_path}: {role} texture could not be verified from "
+                f"{source or declaration.get('asset_name')}; "
+                f"previous binding retained: {current.get(name) or '<parent default>'}"
+            )
+        elif name not in protected_roles and current.get(name) != texture_path.split(".", 1)[0]:
+            updates[name] = texture_path
+    if not updates:
+        return False
+
+    _checkout_material_assets_if_needed((expected_mi, layer_path))
+    ok, errors, _report = _call_create_or_update_layer_instance(
+        helper, parent_layer, layer_path, updates
+    )
+    if not ok or errors:
+        raise RuntimeError(f"generated MYI texture refresh failed: {layer_path} ({errors})")
+    _save_layer_backed_material(helper, mi, layer_asset, layer_path)
+    _log(f"  refreshed generated MYI texture bindings: {layer_path} ({', '.join(updates)})")
+    return True
+
+
+def _save_layer_backed_material(helper, mi, layer_asset, layer_path):
+    safe_save = getattr(helper, "save_asset_package_without_thumbnail", None)
+    if callable(safe_save):
+        # Flush the function parameters before the owning MI rebuilds its render cache.
+        unreal.MaterialEditingLibrary.update_material_function(layer_asset)
+        if not safe_save(layer_asset):
+            raise RuntimeError(f"material layer refresh save failed: {layer_path}")
+        unreal.MaterialEditingLibrary.update_material_instance(mi)
+        if not safe_save(mi):
+            raise RuntimeError(f"layer-backed material refresh save failed: {mi.get_path_name()}")
+        _log(f"  layer-backed MI render parameters refreshed: {mi.get_path_name()}")
+        return True
+    return False
+
+
 def _assign_material_layer_instance(
     mi,
     mat_base: str,
@@ -4229,18 +4351,31 @@ def _assign_material_layer_instance(
                 )
             raise
 
+    # A declared role whose import failed is distinct from one removed from the sidecar.
+    declared_params = {
+        remap[item["param"]]
+        for layer in _entry_layers(entry, preset) if int(layer.get("index", 0)) == 0
+        for item in layer.get("textures", []) if item.get("param") in remap
+    }
+    unresolved_params = declared_params - set(texture_params)
+    retained_params = set(texture_params) | unresolved_params
+    if unresolved_params:
+        _warn(
+            f"  {layer_path}: unresolved declared texture roles "
+            f"{', '.join(sorted(unresolved_params))}; existing bindings retained"
+        )
     layer_overrides_pruned = False
     if clear_missing_managed:
         layer_overrides_pruned = _prune_managed_texture_parameter_overrides(
             layer_asset,
             set(remap.values()),
-            set(texture_params),
+            retained_params,
             update=False,
             managed_bindings={
                 (name, "GLOBAL_PARAMETER", -1) for name in remap.values()
             },
             keep_bindings={
-                (name, "GLOBAL_PARAMETER", -1) for name in texture_params
+                (name, "GLOBAL_PARAMETER", -1) for name in retained_params
             },
         )
         if layer_overrides_pruned:
@@ -4281,7 +4416,7 @@ def _assign_material_layer_instance(
     overrides_pruned = _prune_managed_texture_parameter_overrides(
         mi,
         managed_mi_names,
-        set(),
+        unresolved_params,
         update=False,
     )
     changed, background_errors = _call_set_material_instance_background_layer(
@@ -4300,18 +4435,7 @@ def _assign_material_layer_instance(
     # changed parameter values still require rebuilding the owning MI's cached
     # render parameters/permutation; otherwise the viewport keeps parent defaults.
     # Save directly to avoid the newly-created MYI thumbnail path on UE 5.8.
-    safe_save = getattr(helper, "save_asset_package_without_thumbnail", None)
-    if callable(safe_save):
-        # Refresh the function instance first. Updating only the owning MI leaves
-        # stale compiled MYI texture/sampler state (including VT aspect ratios).
-        unreal.MaterialEditingLibrary.update_material_function(layer_asset)
-        if not safe_save(layer_asset):
-            raise RuntimeError(f"material layer refresh save failed: {layer_path}")
-        unreal.MaterialEditingLibrary.update_material_instance(mi)
-        if not safe_save(mi):
-            raise RuntimeError(f"layer-backed material refresh save failed: {mi.get_path_name()}")
-        changed = True
-        _log(f"  layer-backed MI render parameters refreshed: {mi.get_path_name()}")
+    changed |= _save_layer_backed_material(helper, mi, layer_asset, layer_path)
     _log(f"  background MYI <- {layer_path}")
     return changed
 
@@ -4981,8 +5105,12 @@ def _material_pipeline_mutation_paths(mesh_path: str, data: dict) -> list:
 
 
 def _checkout_material_pipeline_assets(mesh_path: str, data: dict) -> list:
+    return _checkout_material_assets_if_needed(_material_pipeline_mutation_paths(mesh_path, data))
+
+
+def _checkout_material_assets_if_needed(paths) -> list:
     existing = []
-    for path in _material_pipeline_mutation_paths(mesh_path, data):
+    for path in paths:
         if (
             path in _CHECKED_OUT_MATERIAL_PIPELINE_ASSETS
             or not unreal.EditorAssetLibrary.does_asset_exist(path)
@@ -5508,9 +5636,11 @@ def process_mesh(
         )
         params_changed = False
         if reuse_unchanged:
-            _log(
-                f"  existing MI reused unchanged after texture asset sync: {mi_path}"
+            params_changed = _refresh_generated_prop_layer_textures(
+                mi, mat_base, layer_maps, preset, entry
             )
+            if not params_changed:
+                _log(f"  existing MI reused unchanged after texture asset sync: {mi_path}")
         else:
             params_changed = _assign_master_textures(
                 mi,
