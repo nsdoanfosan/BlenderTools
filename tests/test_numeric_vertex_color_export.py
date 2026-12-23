@@ -33,6 +33,7 @@ class NumericColorExportTests(unittest.TestCase):
                         send2ue=types.SimpleNamespace(asset_id='one',asset_data={'one':asset}))),
                     data=types.SimpleNamespace(objects={'mesh':mesh})),
                  'os':os,'settings':settings,'FileTypes':ftypes,
+                 'UnrealTypes':types.SimpleNamespace(SKELETAL_MESH='SkeletalMesh'),
                  'hair_tool_export':types.SimpleNamespace(TEMP_PROPERTY='temporary_hair'),
                  'export_fbx_file':lambda path,values:called.append(('fbx',values)),
                  'export_alembic_file':lambda path,values:called.append(('abc',values))}

@@ -3481,6 +3481,27 @@ class TestSkeletalMaterialSectionRemap(unittest.TestCase):
         self.runtime.unreal_module.CodexMaterialToolsLibrary = Helper(self.calls)
         self.module = _load_module(self.runtime)
 
+    def test_explicit_slot_wins_over_stale_instance_on_another_slot(self):
+        old = FakeMaterialInstanceConstant("/Game/MI/MI_Bark")
+        mesh = FakeSkeletalMesh([
+            FakeSkeletalMaterial("Leaves", old),
+            FakeSkeletalMaterial("Bark"),
+        ])
+        entry = {"slot_name": "Bark", "slot_index": 0}
+        self.assertEqual(self.module._slot_index_for_entry(mesh, entry, "MI_Bark"), 1)
+
+    def test_partial_handoff_keeps_unrelated_assigned_section(self):
+        old = FakeMaterialInstanceConstant("/Game/MI/MI_Leaves")
+        new = FakeMaterialInstanceConstant("/Game/MI/MI_Bark")
+        mesh = FakeSkeletalMesh([
+            FakeSkeletalMaterial("Leaves", old),
+            FakeSkeletalMaterial("Bark"),
+        ])
+        self.assertFalse(self.module._normalize_skeletal_material_slots(mesh, {1: ("Bark", new)}))
+        self.assertEqual(len(mesh.get_editor_property("materials")), 2)
+        self.assertIs(mesh.get_editor_property("materials")[0].get_editor_property("material_interface"), old)
+        self.assertFalse(self.calls)
+
     def test_compaction_remaps_sections_and_persists_imported_slot_names(self):
         mesh = FakeSkeletalMesh(
             [FakeSkeletalMaterial(f"Legacy_{index}") for index in range(4)]

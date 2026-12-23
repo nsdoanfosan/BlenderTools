@@ -278,7 +278,8 @@ class NativeOperatorTests(unittest.TestCase):
                    bpy=self.bpy, queue=queue, os=os, unreal=UNREAL, coordination=COORD,
                    utilities=self.utilities, export=self.export,
                    ToolInfo=types.SimpleNamespace(EXECUTION_QUEUE=types.SimpleNamespace(value="jobs")),
-                   grouppro_export=mock.Mock(), preview_modifier_guard=mock.Mock(),
+                   park_spline_export=mock.Mock(), grouppro_export=mock.Mock(),
+                   preview_modifier_guard=mock.Mock(),
                    armature_modifier_fix=mock.Mock(), hair_tool_export=mock.Mock(),
                    extension=mock.Mock(), ExtensionTasks=types.SimpleNamespace(POST_OPERATION=types.SimpleNamespace(value="post")))
         exec(compile(ast.Module(body=[cls], type_ignores=[]), "operators.py", "exec"), env)
@@ -368,6 +369,17 @@ class NativeOperatorTests(unittest.TestCase):
         self.utilities.remove_unpacked_files.assert_called_once()
         self.export_selection.cleanup.assert_called_once()
         self.utilities.set_context.assert_called_once()
+
+    def test_failed_export_cleanup_restores_previews_and_skips_unreal_save(self):
+        scope = self.real_post_operation.__func__.__globals__
+        scope['park_spline_export'].cleanup.side_effect = RuntimeError('cleanup failed')
+        with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
+            self.real_post_operation()
+        scope['preview_modifier_guard'].cleanup.assert_called_once()
+        scope['hair_tool_export'].restore_bridge_previews.assert_called_once()
+        self.utilities.set_context.assert_called_once()
+        self.export_selection.cleanup.assert_called_once()
+        self.extension.run_extension_tasks.assert_not_called()
 
     def test_modal_cancel_never_completes_after_clearing_queue(self):
         self.enqueue(self.verified_import)
