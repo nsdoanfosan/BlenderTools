@@ -325,19 +325,26 @@ class Send2Ue(bpy.types.Operator):
         park_spline_export.prepare(bpy.context.scene.send2ue)
 
     def post_operation(self):
-        park_spline_export.cleanup()
-        grouppro_export.cleanup()
+        from contextlib import ExitStack
+        from .core import export_selection
 
-        # Restore preview visibility before returning the user's scene state.
-        preview_modifier_guard.cleanup()
+        # Run all local cleanup in the original order even if an earlier step
+        # raises. Do not run the Unreal save stage after failed preparation.
+        def cleanup_temporary_exports():
+            with ExitStack() as temporary:
+                temporary.callback(lambda: hair_tool_export.cleanup())
+                temporary.callback(lambda: armature_modifier_fix.cleanup())
+                temporary.callback(lambda: preview_modifier_guard.cleanup())
+                temporary.callback(lambda: grouppro_export.cleanup())
+                temporary.callback(lambda: park_spline_export.cleanup())
 
-        # Remove the temporary armature bindings added for un-skinned child meshes.
-        armature_modifier_fix.cleanup()
+        with ExitStack() as final:
+            final.callback(lambda: hair_tool_export.restore_bridge_previews())
+            final.callback(lambda: utilities.set_context(self.state.get('context', {})))
+            final.callback(lambda: export_selection.cleanup())
+            final.callback(lambda: utilities.remove_unpacked_files(self.state.get('unpacked_files', {})))
+            cleanup_temporary_exports()
 
-        # Remove export-only Hair Tool meshes before restoring the user's context.
-        hair_tool_export.cleanup()
-
-        try:
             operation = getattr(self, '_wq_operation', None)
             if operation is not None and not unreal._COMMAND_RECORDING_STACK:
                 operation.check()
@@ -345,13 +352,6 @@ class Send2Ue(bpy.types.Operator):
                     coordination.require_asset_scopes(asset_data, bpy.context.scene.send2ue)
             # This extension stage can save generated Skeleton dependencies.
             extension.run_extension_tasks(ExtensionTasks.POST_OPERATION.value)
-        finally:
-            # Restore local Blender state even if the final Unreal save failed.
-            utilities.remove_unpacked_files(self.state.get('unpacked_files', {}))
-            from .core import export_selection
-            export_selection.cleanup()
-            utilities.set_context(self.state.get('context', {}))
-            hair_tool_export.restore_bridge_previews()
 
 
 class SettingsDialog(bpy.types.Operator, dialog.Send2UnrealDialog):

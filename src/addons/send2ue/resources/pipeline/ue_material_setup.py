@@ -2846,17 +2846,35 @@ def _slot_index_for_entry(mesh, entry: dict, mat_name: str):
     candidates = _entry_slot_match_names(entry, mat_name)
     if not candidates:
         return None
-    candidate_set = set(candidates)
-    candidate_folded = {name.casefold() for name in candidates}
+    # Declared FBX slots outrank the material currently occupying a slot.
+    # Reimports can leave the desired MI on another, unrelated slot.
     _property_name, material_entries = _mesh_material_entries(mesh)
-    for i, material_entry in enumerate(material_entries):
-        slot_names = _static_material_name_values(material_entry)
-        if any(name in candidate_set for name in slot_names):
-            return i
-    for i, material_entry in enumerate(material_entries):
-        slot_names = _static_material_name_values(material_entry)
-        if any(str(name).casefold() in candidate_folded for name in slot_names):
-            return i
+    explicit = _entry_slot_display_name(entry, "")
+    if explicit:
+        candidates = [explicit] + [v for v in candidates if v != explicit]
+    slots = []
+    for material_entry in material_entries:
+        names = []
+        for prop in ("material_slot_name", "imported_material_slot_name"):
+            try:
+                name = material_entry.get_editor_property(prop)
+            except Exception:
+                continue
+            if name:
+                names.append(str(name))
+        slots.append(names)
+    for by_slot in (True, False):
+        groups = slots if by_slot else [_static_material_name_values(e) for e in material_entries]
+        for exact in (True, False):
+            for candidate in candidates:
+                matches = [i for i, names in enumerate(groups) if any(
+                    candidate == name if exact else candidate.casefold() == str(name).casefold()
+                    for name in names)]
+                if matches:
+                    # Prefer agreement on both current and imported names. The JSON
+                    # index may be local to a child of a combined FBX.
+                    return max(matches, key=lambda i: sum(
+                        candidate.casefold() == str(n).casefold() for n in groups[i]))
     return None
 
 
@@ -3279,6 +3297,12 @@ def _normalize_skeletal_material_slots(mesh, assignments: dict) -> bool:
                 break
     materials_changed = not unchanged
     section_remap = _complete_skeletal_section_remap(material_entries, ordered)
+    mapped = {old for old, _new in section_remap}
+    if any(i not in mapped and slot.get_editor_property("material_interface") is not None
+           for i, slot in enumerate(material_entries)):
+        # A partial handoff must not truncate unclaimed skeletal sections.
+        _warn("  preserving unmatched skeletal material slots; skipping compaction")
+        return False
     # The sidecar is the canonical slot domain.  Reimport can append duplicate
     # FBX slots, and retaining those indices makes every later Assembly build
     # treat the drift as authored data.  Compact first, then remap every proven
@@ -3343,10 +3367,12 @@ def _assign_layer_zero_textures(
     mi,
     param_tex_map: dict,
     clear_missing_managed: bool = False,
+    failed_roles=(),
 ) -> bool:
     """Fallback for stale editors: Python can address only material layer index 0."""
     changed = False
-    accepted_names = set()
+    # Failed source imports are distinct from stale overrides rejected by a setter.
+    accepted_names = set(failed_roles)
     association = unreal.MaterialParameterAssociation.LAYER_PARAMETER
     for param, tex_path in param_tex_map.items():
         try:
@@ -3449,6 +3475,7 @@ def _import_layer_textures(
     layer_maps = []
     for layer in layers:
         param_tex_map = {}
+        failed_roles = set()
         for texture in layer.get("textures", []):
             param = texture.get("param")
             tex_path = _import_texture(
@@ -3464,11 +3491,14 @@ def _import_layer_textures(
             )
             if tex_path and param in KNOWN_PARAMS:
                 param_tex_map[param] = tex_path
+            elif param in KNOWN_PARAMS:
+                failed_roles.add(param)
         layer_maps.append(
             {
                 "name": layer.get("name", "Base"),
                 "index": int(layer.get("index", len(layer_maps))),
                 "textures": param_tex_map,
+                **({"failed_roles": sorted(failed_roles)} if failed_roles else {}),
             }
         )
     return layer_maps
@@ -3541,7 +3571,11 @@ def _assign_surface_layer_textures(
     helper = getattr(unreal, "CodexMaterialToolsLibrary", None)
     if helper and hasattr(helper, "set_material_instance_layer_texture_parameter_value"):
         changed = False
-        keep_bindings = set()
+        keep_bindings = {
+            (str(name), "LAYER_PARAMETER", int(layer.get("index", 0)))
+            for layer in layer_maps
+            for name in layer.get("failed_roles", ())
+        }
         layer_indices = {
             int(layer.get("index", 0)) for layer in layer_maps
         }
@@ -3587,14 +3621,16 @@ def _assign_surface_layer_textures(
 
     if len(layer_maps) > 1 or any(int(layer.get("index", 0)) != 0 for layer in layer_maps):
         _warn("  indexed layer helper missing; assigning only layer[0] textures")
-    first_layer = next(
-        (layer.get("textures", {}) for layer in layer_maps if int(layer.get("index", 0)) == 0),
-        {},
-    )
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        return False
+    base = base or {}
+    first_layer = base.get("textures", {})
     return _assign_layer_zero_textures(
         mi,
         first_layer,
         clear_missing_managed=clear_missing_managed,
+        failed_roles=base.get("failed_roles", ()),
     )
 
 
@@ -3613,7 +3649,10 @@ def _assign_flat_textures(
     clear_missing_managed: bool = False,
 ) -> bool:
     changed = False
-    keep_names = set()
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        return False
+    keep_names = {param_map[k] for k in (base or {}).get("failed_roles", ()) if param_map.get(k)}
     for layer_param, tex_path in _first_layer_textures(layer_maps).items():
         flat_param = param_map.get(layer_param)
         if not flat_param:
@@ -4365,7 +4404,7 @@ def _assign_material_layer_instance(
             f"{', '.join(sorted(unresolved_params))}; existing bindings retained"
         )
     layer_overrides_pruned = False
-    if clear_missing_managed:
+    if clear_missing_managed and (not layer_maps or any(int(layer.get("index", 0)) == 0 for layer in layer_maps)):
         layer_overrides_pruned = _prune_managed_texture_parameter_overrides(
             layer_asset,
             set(remap.values()),
@@ -4754,7 +4793,10 @@ def _assign_hair_tool_parameters(
     clear_missing_managed: bool = False,
 ) -> bool:
     changed = False
-    keep_texture_names = set()
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        clear_missing_managed = False
+    keep_texture_names = set((base or {}).get("failed_roles", ()))
     for param, tex_path in _first_layer_textures(layer_maps).items():
         try:
             texture = unreal.load_asset(tex_path)
@@ -5111,10 +5153,8 @@ def _checkout_material_pipeline_assets(mesh_path: str, data: dict) -> list:
 def _checkout_material_assets_if_needed(paths) -> list:
     existing = []
     for path in paths:
-        if (
-            path in _CHECKED_OUT_MATERIAL_PIPELINE_ASSETS
-            or not unreal.EditorAssetLibrary.does_asset_exist(path)
-        ):
+        # A submit or revert can invalidate an earlier checkout in the same editor.
+        if path in existing or not unreal.EditorAssetLibrary.does_asset_exist(path):
             continue
         if _material_asset_needs_checkout(path):
             existing.append(path)
@@ -5419,6 +5459,7 @@ def process_mesh(
                 raise RuntimeError('Existing material interface missing: ' + target_material_path)
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, assigned)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, assigned, slot_name):
                 changed = True
             _log(f'  existing material retained in slot[{slot_index}]: {target_material_path}')
@@ -5440,6 +5481,7 @@ def process_mesh(
             )
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
                 changed = True
             continue
@@ -5474,6 +5516,7 @@ def process_mesh(
             _log(f"  hair slot[{slot_index}] '{mat_name}' -> {mi_path}")
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, mi, slot_name):
                 changed = True
             continue
@@ -5486,6 +5529,7 @@ def process_mesh(
                 continue
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, glass_mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, glass_mi, slot_name):
                 _log(f"  슬롯[{slot_index}] '{mat_name}' → 글래스 MI 할당(공유)")
                 changed = True
@@ -5562,6 +5606,7 @@ def process_mesh(
                 changed = True
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, mi, slot_name):
                 changed = True
             continue
@@ -5621,6 +5666,7 @@ def process_mesh(
                 )
                 if _is_skeletal_mesh(mesh):
                     skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+                claimed_slots.add(slot_index)
                 if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
                     changed = True
             continue
@@ -5672,6 +5718,7 @@ def process_mesh(
             )
         if _is_skeletal_mesh(mesh):
             skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+        claimed_slots.add(slot_index)
         if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
             changed = True
 
