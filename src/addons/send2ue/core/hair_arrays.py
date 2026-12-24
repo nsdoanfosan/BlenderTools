@@ -135,3 +135,12 @@ def _holds_array(value):
         return False  # long plain lists hold numbers; arrays are stored as arrays
     return any(isinstance(item, np.ndarray)
                or isinstance(item, (dict, list, tuple)) and _holds_array(item) for item in items)
+
+
+def strand_roots(corners, parameters, count):
+    """1 for a vertex whose corners all sit at parameter 0, else 0. A missing (NaN) parameter is not a root."""
+    away = ~(np.abs(np.asarray(parameters, dtype=np.float64)) <= 1e-6)
+    roots = np.zeros(count, dtype=np.int32)
+    roots[corners] = 1
+    roots[np.asarray(corners)[away]] = 0
+    return roots

@@ -544,12 +544,8 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
         longitudinal = rm.attributes.get('UVHelperGN')
         if longitudinal and longitudinal.domain == 'CORNER' and longitudinal.data_type == 'FLOAT_VECTOR':
             corners = hair_arrays.corner_vertices(rm)
-            # A missing (NaN) parameter is not a root, so test for closeness and invert.
-            away = ~(np.abs(hair_arrays.read(longitudinal.data, 'vector', 3)[:, 1].astype(np.float64)) <= 1e-6)
-            roots = np.zeros(len(rm.vertices), dtype=np.int32)
-            roots[corners] = 1
-            roots[corners[away]] = 0
-            _int_attribute(rm, 'send2ue_strand_root', roots)
+            _int_attribute(rm, 'send2ue_strand_root', hair_arrays.strand_roots(
+                corners, hair_arrays.read(longitudinal.data, 'vector', 3)[:, 1], len(rm.vertices)))
         gm.calc_loop_triangles()
         packet = {'vertices': hair_arrays.read(gm.vertices, 'co', 3).tolist(),
                   'triangles': hair_arrays.read(gm.loop_triangles, 'vertices', 3, np.int32).tolist(),

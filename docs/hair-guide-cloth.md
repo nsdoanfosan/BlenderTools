@@ -456,3 +456,10 @@ Live refresh processes components with an authored Cloth Asset property.
 Native collision pose views can expose a skinned asset through `GetAsset` while
 leaving that property empty. They are excluded from proxy/config refresh so a
 pose-only helper cannot be activated as another simulation.
+
+## Export target and Wet/Dry rules
+
+- A Hair Tool source whose explicit export target is not itself an export unit
+  counts as a shared dependency and is exported. Its parents are not searched.
+- When a unit has a Wet variant, the export stops if the Wet and Dry simulation
+  guides, weights or response masks differ.
