@@ -2429,6 +2429,20 @@ class TestVerifiedHairNaniteSettings(unittest.TestCase):
                     self.assertEqual(mesh.nanite_settings.properties, before)
                     self.assertFalse(mesh.notified)
 
+    def test_assigned_mi_blend_takes_precedence_over_opaque_sidecar(self):
+        self.runtime.unreal_module.BlendMode = types.SimpleNamespace(
+            BLEND_OPAQUE="opaque", BLEND_MASKED="masked")
+        for blend in ("opaque", "masked", "translucent", "colored_transmittance"):
+            with self.subTest(blend=blend):
+                mesh = FakeNaniteMesh()
+                mesh.nanite_settings.properties["enabled"] = True
+                assigned = types.SimpleNamespace(get_blend_mode=lambda: blend)
+                slot = types.SimpleNamespace(get_editor_property=lambda key: assigned)
+                self.module._mesh_material_entries = lambda obj: ("materials", [types.SimpleNamespace(get_editor_property=lambda key: None)]*4+[slot])
+                data = {"materials": [{"name": "Glass", "slot_index": 4, "translucent": False}]}
+                self.module._set_skeletal_material_nanite(mesh, data, "/Game/Glass")
+                self.assertEqual(mesh.nanite_settings.properties["enabled"], blend in ("opaque", "masked"))
+
     def test_tree_material_handoff_retains_voxelize_policy(self):
         mesh = FakeNaniteMesh()
         self.module._nanite_shape_preservation_voxelize = lambda: "VOXELIZE"
@@ -2447,6 +2461,153 @@ class TestVerifiedHairNaniteSettings(unittest.TestCase):
         self.assertFalse(mesh.nanite_settings.properties["enabled"])
         self.assertEqual(mesh.nanite_settings.properties["shape_preservation"], "NONE")
         self.assertFalse(self.module._set_nanite(mesh, True))
+
+
+class TestSurfaceNaniteDefaults(unittest.TestCase):
+    AUTO, PERCENT, ERROR = "AUTO", "PERCENT_TRIANGLES", "RELATIVE_ERROR"
+    PROP = {"materials": [{"name": "M_Plank", "master_preset": "prop"}]}
+
+    def setUp(self):
+        self.runtime = FakeRuntime()
+        self.runtime.unreal_module.NaniteFallbackTarget = types.SimpleNamespace(
+            AUTO=self.AUTO, PERCENT_TRIANGLES=self.PERCENT, RELATIVE_ERROR=self.ERROR)
+        self.module = _load_module(self.runtime)
+
+    def mesh(self, triangles=None, **settings):
+        mesh = FakeNaniteMesh()
+        mesh.nanite_settings.properties.update(
+            explicit_tangents=False, fallback_target=self.AUTO,
+            fallback_percent_triangles=1.0)
+        mesh.nanite_settings.properties.update(settings)
+        if triangles is not None:
+            built = {}  # Tags stay empty until the vertex query finishes the build.
+            unreal = self.runtime.unreal_module
+            unreal.StaticMesh = FakeStaticMesh
+            unreal.SkeletalMeshEditorSubsystem = object()
+            unreal.get_editor_subsystem = lambda _kind: types.SimpleNamespace(
+                get_num_verts=lambda asset, lod: built.update(triangles))
+            unreal.AssetRegistryHelpers = types.SimpleNamespace(
+                create_asset_data=lambda asset: types.SimpleNamespace(
+                    get_tag_value=lambda tag: built.get(tag)))
+        return mesh
+
+    def send(self, mesh, data=None, path="/Game/Meshes/Prop"):
+        return self.module._set_skeletal_material_nanite(mesh, data or self.PROP, path)
+
+    def values(self, mesh):
+        return tuple(mesh.nanite_settings.properties[name] for name in (
+            "enabled", "explicit_tangents", "fallback_target", "fallback_percent_triangles"))
+
+    def test_surface_mesh_gets_tangents_and_full_fallback_once(self):
+        mesh = self.mesh()
+        self.assertTrue(self.send(mesh))
+        self.assertEqual(self.values(mesh), (True, True, self.PERCENT, 1.0))
+        self.assertTrue(mesh.notified)
+        self.assertFalse(self.send(mesh))
+
+    def test_already_enabled_mesh_on_engine_defaults_is_completed(self):
+        mesh = self.mesh(enabled=True)
+        self.assertTrue(self.send(mesh))
+        self.assertEqual(self.values(mesh), (True, True, self.PERCENT, 1.0))
+
+    def test_artist_fallback_and_tangent_choices_survive(self):
+        for settings in (
+            dict(fallback_target=self.ERROR),
+            dict(fallback_target=self.PERCENT, fallback_percent_triangles=0.25),
+            dict(fallback_target=self.PERCENT),
+            dict(fallback_percent_triangles=0.25),
+        ):
+            with self.subTest(settings=settings):
+                mesh = self.mesh(enabled=True, **settings)
+                before = dict(mesh.nanite_settings.properties)
+                self.assertFalse(self.send(mesh))
+                self.assertEqual(mesh.nanite_settings.properties, before)
+
+    def test_hair_and_tree_keep_their_own_fallback(self):
+        for entry, path in (
+            ({"name": "M_Hair", "master_preset": "hair"}, "/Game/Meshes/Hair"),
+            ({"name": "M_Tree", "master_preset": "tree"}, "/Game/Meshes/Elm"),
+            ({"name": "M_Foliage"}, "/Game/Meshes/Bush"),
+            ({"name": "M_Prop", "master_preset": "prop"}, "/Game/Meshes/Tree/Elm"),
+        ):
+            with self.subTest(entry=entry, path=path):
+                mesh = self.mesh(enabled=True)
+                self.send(mesh, {"materials": [entry]}, path)
+                self.assertEqual(self.values(mesh), (True, False, self.AUTO, 1.0))
+                # Static hair and trees reach the same check from process_mesh.
+                self.assertFalse(self.module._uses_surface_nanite_defaults(
+                    {"materials": [entry]}, path))
+
+    def test_heavy_mesh_keeps_auto_fallback_and_says_so(self):
+        for tags, target in (
+            ({"Triangles": "500000", "NaniteTriangles": "0"}, self.PERCENT),
+            ({"Triangles": "500001", "NaniteTriangles": "0"}, self.AUTO),
+            ({"Triangles": "5998", "NaniteTriangles": "1077094"}, self.AUTO),
+            ({}, self.PERCENT),
+        ):
+            with self.subTest(tags=tags):
+                self.runtime.logs.clear()
+                mesh = self.mesh(tags)
+                self.assertTrue(self.send(mesh))
+                self.assertEqual(self.values(mesh), (True, True, target, 1.0))
+                self.assertEqual(
+                    any("fallback kept on AUTO" in line for line in self.runtime.logs),
+                    target == self.AUTO)
+                self.assertFalse(self.send(mesh))
+
+    def test_older_engine_without_the_properties_still_enables_nanite(self):
+        mesh = FakeNaniteMesh()
+        self.assertTrue(self.send(mesh))
+        self.assertTrue(mesh.nanite_settings.properties["enabled"])
+        del self.runtime.unreal_module.NaniteFallbackTarget
+        self.assertTrue(self.send(self.mesh()))
+
+    def test_opt_out_tag_keeps_mesh_off_and_other_values_do_not(self):
+        library = self.runtime.unreal_module.EditorAssetLibrary
+        for value, enabled in (("off", False), (" OFF ", False), ("on", True), ("", True)):
+            for before in (False, True):
+                with self.subTest(value=value, before=before):
+                    mesh = self.mesh(enabled=before)
+                    library.set_metadata_tag(mesh, "Send2UE.Nanite", value)
+                    self.assertEqual(self.send(mesh), enabled or before)
+                    self.assertEqual(mesh.nanite_settings.properties["enabled"], enabled)
+                    self.assertEqual(
+                        mesh.nanite_settings.properties["explicit_tangents"], enabled)
+
+    def test_static_mesh_transfer_applies_defaults_and_opt_out(self):
+        class StaticNaniteMesh(FakeNaniteMesh, FakeStaticMesh):
+            triangles = (12, 0)
+
+            def get_num_triangles(self, lod):
+                return self.triangles[0]
+
+            def get_num_nanite_triangles(self):
+                return self.triangles[1]
+
+        self.runtime.unreal_module.StaticMesh = FakeStaticMesh
+        self.module._validate_speedtree_handoff_contract = lambda *args, **kwargs: None
+        for step in ("_checkout_material_pipeline_assets",
+                     "_cleanup_imported_source_assets", "_sync_browser_to_mesh"):
+            setattr(self.module, step, lambda *args, **kwargs: None)
+        path = "/Game/Meshes/SM_Prop_Test"
+        data = {"materials": []}
+        self.module._load_json = lambda *args, **kwargs: data
+        for tag, triangles, expected in (
+            ("", (12, 0), (True, True, self.PERCENT, 1.0)),
+            ("", (4000, 900000), (True, True, self.AUTO, 1.0)),
+            ("off", (12, 0), (False, False, self.AUTO, 1.0)),
+        ):
+            with self.subTest(tag=tag, triangles=triangles):
+                mesh = StaticNaniteMesh()
+                mesh.triangles = triangles
+                mesh.nanite_settings = self.mesh().nanite_settings
+                self.runtime.assets[path] = mesh
+                self.runtime.save_calls.clear()
+                self.runtime.unreal_module.EditorAssetLibrary.set_metadata_tag(
+                    mesh, "Send2UE.Nanite", tag)
+                self.module.process_mesh(path)
+                self.assertEqual(self.values(mesh), expected)
+                self.assertEqual(path in self.runtime.save_calls, not tag)
 
 
 class TestRuntimeTolerantMaterialProcess(unittest.TestCase):
@@ -2901,6 +3062,97 @@ class TestRuntimeTolerantMaterialProcess(unittest.TestCase):
         self.assertEqual(self.runtime.texture_parameter_sets, [])
         self.assertEqual(self.runtime.import_tasks, [])
         self.assertNotIn(target_path, self.runtime.save_calls)
+
+    def test_canonical_prop_rebinds_changed_texture_without_clearing_missing_role(self):
+        class LayerInstance(FakeMaterialInstanceConstant):
+            pass
+
+        class TextureRef:
+            def __init__(self, path):
+                self.path = path
+
+            def get_path_name(self):
+                return self.path
+
+        preset = dict(self.module.MASTER_PRESETS["prop"], key="prop")
+        mi_path = preset["mi_folder"] + "/MI_Test"
+        myi_path = preset["layer_instance_folder"] + "/MYI_Test"
+        old_normal = FakeTextureParameterValue("Normal", TextureRef("/Game/Old/T_Normal"))
+        manual_opacity = FakeTextureParameterValue(
+            "Opacity Map", TextureRef("/Game/Artist/T_Opacity"), "LAYER_PARAMETER", 0
+        )
+        layer = LayerInstance(
+            myi_path,
+            parent=FakeMaterialInstanceConstant(preset["layer_parent"]),
+            texture_parameter_values=[
+                FakeTextureParameterValue("Albedo", TextureRef("/Game/Old/T_Albedo")),
+                old_normal,
+            ],
+        )
+        mi = FakeMaterialInstanceConstant(
+            mi_path, FakeMaterialInstanceConstant(preset["master"]), [manual_opacity]
+        )
+        self.runtime.assets.update({mi_path: mi, myi_path: layer})
+        self.runtime.unreal_module.MaterialFunctionMaterialLayerInstance = LayerInstance
+        self.runtime.unreal_module.MaterialEditingLibrary.update_material_function = lambda asset: None
+        calls = []
+
+        class Helper:
+            def dump_material_layers(self, path):
+                return True, json.dumps({
+                    "has_layers": True,
+                    "layers": [{"index": 0, "enabled": True, "path": myi_path}],
+                })
+
+            def create_or_update_material_layer_instance(self, parent, layer_path, updates,
+                                                         scalars, vectors, clear, save):
+                calls.append((parent, layer_path, updates, scalars, vectors, clear, save))
+                layer.texture_parameter_values = [
+                    FakeTextureParameterValue(value.parameter_info.name, TextureRef(updates[value.parameter_info.name]))
+                    if value.parameter_info.name in updates else value
+                    for value in layer.texture_parameter_values
+                ]
+                return True, json.dumps({"ok": True, "created": False}), []
+
+            def save_asset_package_without_thumbnail(self, asset):
+                return True
+
+        self.runtime.unreal_module.CodexMaterialToolsLibrary = Helper()
+        checkout_paths = []
+        self.module._checkout_material_assets_if_needed = lambda paths: checkout_paths.extend(paths)
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "T_Test_Color.png"
+            source_path.write_bytes(b"new albedo bytes")
+            entry = {
+                "name": "M_Test", "slot_index": 0,
+                "layers": [{"index": 0, "textures": [
+                    {"param": "Albedo", "asset_name": "T_Test_Color", "file": str(source_path)},
+                    {"param": "Normal", "asset_name": "T_Test_Normal", "file": str(source_path)},
+                    {"param": "Opacity Map", "asset_name": "T_Test_Opacity", "file": str(source_path)},
+                ]}],
+            }
+            paths = {"Albedo": "/Game/texture/T_Test_Color", "Normal": None,
+                     "Opacity Map": "/Game/texture/T_Test_Opacity"}
+            self.module._import_texture = lambda _file, _asset, role, *args, **kwargs: paths[role]
+            self.configure_process({"materials": [entry]}, preset)
+
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            self.assertEqual([call[2] for call in calls], [{"Albedo": paths["Albedo"]}])
+            self.assertEqual(calls[0][3:7], ({}, {}, False, True))
+            self.assertEqual(checkout_paths, [mi_path, myi_path])
+            self.assertIs(layer.texture_parameter_values[1], old_normal)
+            self.assertEqual(mi.texture_parameter_values, [manual_opacity])
+            self.assertTrue(any(
+                "Normal texture could not be verified" in warning
+                and str(source_path) in warning
+                and "previous binding retained: /Game/Old/T_Normal" in warning
+                for warning in self.runtime.warnings
+            ))
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            entry["material_instance_ownership"] = "artist"
+            paths["Albedo"] = "/Game/texture/T_Artist_Should_Stay"
+            self.assertTrue(self.module.process_mesh(self.mesh_path))
+            self.assertEqual(len(calls), 1)
 
     def test_existing_generated_mi_reimports_changed_texture_without_material_mutation(
         self,
@@ -3389,6 +3641,27 @@ class TestSkeletalMaterialSectionRemap(unittest.TestCase):
 
         self.runtime.unreal_module.CodexMaterialToolsLibrary = Helper(self.calls)
         self.module = _load_module(self.runtime)
+
+    def test_explicit_slot_wins_over_stale_instance_on_another_slot(self):
+        old = FakeMaterialInstanceConstant("/Game/MI/MI_Bark")
+        mesh = FakeSkeletalMesh([
+            FakeSkeletalMaterial("Leaves", old),
+            FakeSkeletalMaterial("Bark"),
+        ])
+        entry = {"slot_name": "Bark", "slot_index": 0}
+        self.assertEqual(self.module._slot_index_for_entry(mesh, entry, "MI_Bark"), 1)
+
+    def test_partial_handoff_keeps_unrelated_assigned_section(self):
+        old = FakeMaterialInstanceConstant("/Game/MI/MI_Leaves")
+        new = FakeMaterialInstanceConstant("/Game/MI/MI_Bark")
+        mesh = FakeSkeletalMesh([
+            FakeSkeletalMaterial("Leaves", old),
+            FakeSkeletalMaterial("Bark"),
+        ])
+        self.assertFalse(self.module._normalize_skeletal_material_slots(mesh, {1: ("Bark", new)}))
+        self.assertEqual(len(mesh.get_editor_property("materials")), 2)
+        self.assertIs(mesh.get_editor_property("materials")[0].get_editor_property("material_interface"), old)
+        self.assertFalse(self.calls)
 
     def test_compaction_remaps_sections_and_persists_imported_slot_names(self):
         mesh = FakeSkeletalMesh(

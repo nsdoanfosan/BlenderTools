@@ -16,6 +16,52 @@ SPEC = importlib.util.spec_from_file_location('ue_hair_guide_cloth_test', PATH)
 M = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(M)
 
 
+class DataflowCompatibilityTests(unittest.TestCase):
+    def make_graph(self, *, missing=False):
+        graph = object()
+        structure = {'nodes': [{'name':'SimImport','guid':'AA'},
+                               {'name':'MergeGuideAndRender','guid':'BB'}],
+                     'connections': []}
+        source = Mock()
+        source.get_typed_outer.return_value = graph
+        target = Mock()
+        target.get_typed_outer.return_value = graph
+        orphan = Mock()
+        orphan.get_typed_outer.return_value = graph
+        orphan.get_name.return_value = 'DataflowEdNode_0'
+        graph_asset = Mock()
+        graph_asset.get_editor_property.return_value.get_editor_property.return_value = graph
+
+        def dispatch(method, args):
+            if method == 'GetGraphStructure':
+                return json.dumps(structure)
+            if method == 'GetNodeInfo':
+                if args[0] is orphan:
+                    raise RuntimeError("DataflowAgentToolset: [NotFound:NodePath] No node 'DataflowEdNode_0'.")
+                return json.dumps({'guid':'AA' if args[0] is source else 'BB'})
+            if method == 'ConnectNodePins':
+                structure['connections'].append({'fromNode':'SimImport','fromPin':args[1],
+                    'toNode':'MergeGuideAndRender','toPin':args[3]})
+                return None
+            raise AssertionError(method)
+
+        unreal = SimpleNamespace(Dataflow=object, DataflowAgentToolset=object, DataflowEdNode=object,
+            get_default_object=lambda _kind: SimpleNamespace(call_method=dispatch),
+            ObjectIterator=lambda _kind: [source,orphan] if missing else [source,target,orphan])
+        return unreal,graph_asset
+
+    def test_void_connection_is_verified_and_orphan_is_ignored(self):
+        unreal,asset = self.make_graph()
+        _graph,call,_structure,nodes,_infos = M._graph(unreal,asset)
+        self.assertTrue(call('ConnectNodePins', nodes['SimImport'], 'Collection',
+                             nodes['MergeGuideAndRender'], 'Collections[0]'))
+
+    def test_orphan_cannot_hide_unresolved_active_node(self):
+        unreal,asset = self.make_graph(missing=True)
+        with self.assertRaisesRegex(RuntimeError,'MergeGuideAndRender'):
+            M._graph(unreal,asset)
+
+
 def fixture():
     mesh = {'vertices': [[0, 0, 0], [.01, 0, 0], [0, .01, 0]],
             'triangles': [[0, 1, 2]], 'guide_ids': [7, 7, 7], 'weights': [0, 0, 1]}
@@ -424,6 +470,34 @@ class EditorHandoffTests(unittest.TestCase):
 
 
 class AuthoredMapCorrespondenceTests(unittest.TestCase):
+    def test_saved_guide_identity_resamples_paint_after_tip_and_sample_count_change(self):
+        def strip(samples):
+            return {'sim_positions': [[x, y, 0] for y in samples for x in (0, 1)],
+                    'sim_triangles': [tri for i in range(len(samples) - 1)
+                                      for tri in ([2*i, 2*i+1, 2*i+3], [2*i, 2*i+3, 2*i+2])],
+                    'sim_import_vertex_ids_2d': list(range(2 * len(samples))),
+                    'kinematic_sim_indices': [0, 1]}
+
+        key = '["source",0]'
+        row = {'key': key, 'weight': M._guide_key_weight(key), 'source': 'source'}
+        old, new = strip([0, 1]), strip([0, 1, 2])
+        old_owner = {'sim_guide_ids': [1] * 4}
+        owner = {'sim_source_indices': list(range(6)), 'sim_source_identity_unique': [True] * 6}
+        packet = {'parts': [{'source_guide': 'source', 'simulation_mesh': {'effective_mode': 'RIBBON'}}]}
+        node = {'name': 'Paint', 'type': 'FChaosClothAssetWeightMapNode',
+                'props': {'MeshTarget': 'Simulation', 'MapOverrideType': 'ReplaceAll',
+                          'Snapshots': '(ActiveSnapshot=-1)', 'bIsFrozen': 'False',
+                          'VertexWeights': '(0.1,0.25,0.5,0.75)'}}
+        with patch.object(M, '_guide_identity_rows', return_value=([row['weight']] * 6, {1: row})):
+            saved = M._encode_guide_identities(old, packet, old_owner)
+            with self.assertRaisesRegex(ValueError, 'do not match'):
+                M._decode_guide_identities(saved, new)
+            with patch.object(M, '_automatic_ribbon_paint_keys', return_value={key}):
+                maps = M._weight_map_updates({'nodes': [node]}, {'built_mapping': old},
+                    {'built_mapping': new}, packet, owner, effective_map_names={'Paint': 'Paint'},
+                    previous_guide_identities=M._decode_guide_identities(saved, old))
+        self.assertEqual(maps['Paint'][2], [.1, .25, .3, .5, .5, .75])
+
     def test_diagonal_flip_keeps_the_same_painted_quad_but_rejects_a_new_vertex(self):
         from collections import Counter
         a=Counter({(0,1,3):1,(0,2,3):1})
@@ -600,6 +674,8 @@ class PublishHarness:
                         if name == 'ClothAssetTerminal' else []}
                  for name, typ in asset.node_types.items()}
         for name, info in infos.items():
+            if name in asset.config_properties:
+                info['properties'] = copy.deepcopy(asset.config_properties[name])
             if info['type'] == 'FChaosClothAssetImportNode':
                 info['properties'] = {
                     'ClothAsset': "/Script/ChaosClothAsset.ChaosClothAsset'" + asset.binding + '.' + asset.binding.rsplit('/', 1)[-1] + "'",
@@ -613,7 +689,10 @@ class PublishHarness:
             elif operation == 'AddNode':
                 _, typ, name, props, _, _ = args
                 asset.node_types[name] = typ
-                asset.binding = json.loads(props)['ClothAsset']
+                if typ == 'FChaosClothAssetImportNode':
+                    asset.binding = json.loads(props)['ClothAsset']
+                else:
+                    asset.config_properties[name] = json.loads(props)
                 return SimpleNamespace(name=name)
             elif operation == 'UpdateNode':
                 props = json.loads(args[1]); asset.binding = props['ClothAsset']
@@ -809,6 +888,10 @@ class PublicationTests(unittest.TestCase):
     def test_first_publication_is_explicitly_saved_without_source_control(self):
         h = PublishHarness(existing=False)
         h.publish()
+        settings = h.assets[h.target].config_properties['HairSkinCollisionCadence']
+        self.assertEqual((settings['NumIterations'], settings['MaxNumIterations'],
+                          settings['NumSubstepsImported']['ImportedValue']), (1, 1, 1))
+        self.assertFalse(settings['bEnableDynamicSubstepping'])
         self.assertIn(h.target, h.saved, 'DuplicateAsset alone is not a disk save in the cold worker')
         self.assertEqual(h.saved[h.target]['binding'], h.new_binding)
         self.assertEqual(h.saved[h.target]['metadata'][M.CONTENT], 'new-content')

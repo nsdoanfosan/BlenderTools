@@ -132,6 +132,28 @@ class CollectionProofTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     H._verify_physics_derivation(audit(changed), binding)
 
+    def test_native_pom_blend_is_checked_against_the_independent_artist_stage(self):
+        binding = self.physics_collection()
+        binding['built_mapping']['render_deformer_skinning_blend'] = [0.0, 1.0]
+        add_attribute(binding, 'RenderVertices', 'RenderDeformerSkinningBlend')
+        expected = copy.deepcopy(binding)
+        expected['built_mapping']['kinematic_sim_indices'] = [1]
+        expected['built_mapping']['render_deformer_skinning_blend'] = [0.5, 1.0]
+        change_hash(expected, 'Selection', 'KinematicVertices3D')
+        change_hash(expected, 'RenderVertices', 'RenderDeformerSkinningBlend')
+        expected[C.KEY]['blake3'] = 'c' * 64
+        H._verify_physics_derivation(audit(expected), binding, native_skinning_blend=True)
+        H._verify_published_collection(audit(expected), expected, set())
+        with self.assertRaises(RuntimeError):
+            H._verify_published_collection(audit(binding), expected, set())
+        for group, name in (('RenderVertices', 'ProxyDeformerData'),
+                            ('SimVertices3D', 'TetherKinematicIndex')):
+            changed = copy.deepcopy(expected)
+            change_hash(changed, group, name)
+            changed[C.KEY]['blake3'] = 'd' * 64
+            with self.assertRaises(RuntimeError):
+                H._verify_physics_derivation(audit(changed), binding, native_skinning_blend=True)
+
     def test_artist_physics_derivation_requires_complete_evidence(self):
         binding = self.physics_collection()
         changed = copy.deepcopy(binding)

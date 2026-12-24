@@ -93,6 +93,22 @@ def _activate_export_collection(collection):
         layer.collection.hide_render = False
 
 
+def _unit_owner(obj, units):
+    """Use the same explicit Hair Tool target for activation and selection."""
+    target = obj.get('_htue_export_target')
+    if target is not None:
+        name = getattr(target, 'name', None)
+        # The lookup also scans unlinked objects in other scenes. An explicit
+        # target outside this collection must never fall back to a sibling.
+        return name if units.get(name) == target else None
+    current = obj
+    while current:
+        if units.get(current.name) == current:
+            return current.name
+        current = current.parent
+    return None
+
+
 def includes(obj):
     if _rules is None:
         return True
@@ -101,13 +117,10 @@ def includes(obj):
     units, selected, declared = _rules
     if obj.get('_send2ue_hair_tool_temp'):
         return True  # These were generated only from already admitted sources.
-    current = obj.get('_htue_export_target') or obj
-    while current:
-        if current.name in units and units[current.name] == current:
-            name = current.name
-            return name in selected and (name not in declared or obj == current or obj in declared[name])
-        current = current.parent
-    return True  # Shared rig/dependency, rather than an export unit.
+    name = _unit_owner(obj, units)
+    if name is None:
+        return True  # Shared rig/dependency.
+    return name in selected and (name not in declared or obj == units[name] or obj in declared[name])
 
 
 def original_visible_export_objects(collection):
@@ -123,6 +136,18 @@ def declared_hair_outputs():
     return _declared_hair_outputs or {}
 
 
+def order_hair_sources(sources):
+    """Keep card and morph vertex order stable after a partial export relinks systems."""
+    ordered = list(sources)
+    indices = {obj: i for i, obj in enumerate(ordered)}
+    for outputs in declared_hair_outputs().values():
+        active = [obj for obj in outputs if obj in indices]
+        slots = sorted(indices[obj] for obj in active)
+        for slot, obj in zip(slots, active):
+            ordered[slot] = obj
+    return ordered
+
+
 def prepare():
     global _state, _rules, _visible_export_objects, _declared_hair_outputs
     if _state is not None:
@@ -135,12 +160,7 @@ def prepare():
     if selected - set(units):
         raise ValueError('Requested Export unit is missing: ' + str(sorted(selected - set(units))))
     def owner(obj):
-        current = obj
-        while current:
-            if current.name in units and units[current.name] == current:
-                return current.name
-            current = current.parent
-        return None
+        return _unit_owner(obj, units)
 
     declared = {}
     hair_outputs = {}
@@ -160,7 +180,13 @@ def prepare():
                     from . import hair_tool_export as hair
                     outputs = resolve_hair_outputs(objects, bpy.data.objects, name,
                         hair.is_hair_tool_object, hair._get_hair_tool_input_object, owner)
-                    hair_outputs[unit] = {obj for obj in outputs if hair.is_hair_tool_object(obj)}
+                    # Resolve terminals as a set, but never use set iteration
+                    # order for the mesh join. Derived outputs have stable names.
+                    rank = {obj: i for i, obj in enumerate(objects)}
+                    hair_outputs[unit] = sorted(
+                        (obj for obj in outputs if hair.is_hair_tool_object(obj)),
+                        key=lambda obj: (rank.get(obj, len(rank)), obj.name_full),
+                    )
                 else:
                     outputs = set(objects)
                 if name in selected:
@@ -188,7 +214,9 @@ def prepare():
                 if parent.type == 'ARMATURE':
                     dependencies.add(parent)
                 parent = parent.parent
-    affected = (set(collection.objects) | set().union(*declared.values()) | dependencies) if declared else set(collection.objects)
+    affected = list(collection.objects)
+    extra = (set().union(*declared.values()) | dependencies) - set(affected)
+    affected.extend(sorted(extra, key=lambda obj: obj.name_full))
     _state = [(o, collection in o.users_collection, o.hide_get(), o.hide_viewport, o.hide_render, o.hide_select) for o in affected]
     _rules = units, selected, declared
     _declared_hair_outputs = hair_outputs

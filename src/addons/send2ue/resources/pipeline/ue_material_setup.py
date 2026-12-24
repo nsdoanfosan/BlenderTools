@@ -17,6 +17,7 @@ process_mesh(asset_path) 를 RPC 로 호출한다. 수동 실행도 가능.
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -503,6 +504,10 @@ OPACITY_ALPHA_COVERAGE_THRESHOLD = 0.3333
 # import 되는 StaticMesh 를 자동으로 Nanite 로 등록할지(반투명 머티리얼 메쉬는 자동 제외).
 ENABLE_NANITE = True
 ENABLE_SKELETAL_NANITE_VOXELIZE = True
+# 에셋 메타데이터 태그 Send2UE.Nanite=off 인 메쉬는 재전송해도 Nanite 를 켜지 않는다.
+NANITE_OPT_OUT_TAG = "Send2UE.Nanite"
+# 이보다 무거운 메쉬는 100% fallback 의 레이트레이싱 메모리가 커서 AUTO 를 유지한다.
+NANITE_FULL_FALLBACK_MAX_TRIANGLES = 500000
 DYNAMIC_WIND_JSON_SUFFIX = "_dynamic_wind_import_from_megaplant_groups.json"
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1747,12 +1752,69 @@ def _set_nanite_bool(nanite, property_name: str, value) -> bool:
         return False
 
 
+def _nanite_opted_out(mesh) -> bool:
+    """True when the asset carries the metadata tag Send2UE.Nanite=off."""
+    try:
+        value = unreal.EditorAssetLibrary.get_metadata_tag(mesh, NANITE_OPT_OUT_TAG)
+    except Exception as exc:
+        _warn(f"  {NANITE_OPT_OUT_TAG} tag could not be read: {exc}")
+        return False
+    return str(value or "").strip().casefold() == "off"
+
+
+def _source_triangle_count(mesh):
+    """Source triangles, or None. LOD0 of a Nanite mesh can be a reduced fallback."""
+    try:
+        if isinstance(mesh, unreal.StaticMesh):
+            return max(mesh.get_num_triangles(0), mesh.get_num_nanite_triangles()) or None
+        # Reading the vertex count waits for a running build; the tags are stale until then.
+        unreal.get_editor_subsystem(
+            unreal.SkeletalMeshEditorSubsystem
+        ).get_num_verts(mesh, 0)
+        asset_data = unreal.AssetRegistryHelpers.create_asset_data(mesh)
+        return max(
+            int(_asset_data_tag_value(asset_data, tag) or 0)
+            for tag in ("Triangles", "NaniteTriangles")
+        ) or None
+    except Exception:
+        return None
+
+
+def _set_nanite_surface_defaults(mesh, nanite) -> bool:
+    """Use source tangents and a full fallback unless an artist chose a fallback."""
+    try:
+        targets = unreal.NaniteFallbackTarget
+        if (
+            nanite.get_editor_property("fallback_target") != targets.AUTO
+            or float(nanite.get_editor_property("fallback_percent_triangles")) != 1.0
+        ):
+            return False
+    except Exception:
+        return False  # Older engines have no fallback target.
+    changed = _set_nanite_bool(nanite, "explicit_tangents", True)
+    triangles = _source_triangle_count(mesh)
+    if triangles is not None and triangles > NANITE_FULL_FALLBACK_MAX_TRIANGLES:
+        _log(
+            f"  Nanite fallback kept on AUTO: {triangles} triangles is above "
+            f"{NANITE_FULL_FALLBACK_MAX_TRIANGLES}"
+        )
+        return changed
+    try:
+        # The percentage is already 1.0 here; AUTO is what ignores it.
+        nanite.set_editor_property("fallback_target", targets.PERCENT_TRIANGLES)
+    except Exception as exc:
+        _warn(f"  Nanite fallback_target set failed: {exc}")
+        return changed
+    return True
+
+
 def _set_nanite(
     mesh,
     enabled: bool,
     shape_preservation=None,
     voxel_ndf=None,
     voxel_opacity=None,
+    surface_defaults: bool = False,
 ) -> bool:
     """Set mesh Nanite settings. Returns True when any value changed."""
     # The material post-import pass must not undo the importer's morph guard.
@@ -1760,6 +1822,9 @@ def _set_nanite(
     if _is_skeletal_mesh(mesh) and mesh.get_editor_property("morph_targets"):
         enabled = False
         _log("  Skeletal morph targets detected: using classic skinned rendering")
+    if enabled and _nanite_opted_out(mesh):
+        enabled = False
+        _log(f"  Nanite kept off by metadata tag {NANITE_OPT_OUT_TAG}=off")
     nanite = mesh.get_editor_property("nanite_settings")
     changed = False
     if bool(nanite.get_editor_property("enabled")) != enabled:
@@ -1769,6 +1834,8 @@ def _set_nanite(
         changed = _set_nanite_shape_preservation(nanite, shape_preservation) or changed
         changed = _set_nanite_bool(nanite, "voxel_ndf", voxel_ndf) or changed
         changed = _set_nanite_bool(nanite, "voxel_opacity", voxel_opacity) or changed
+        if surface_defaults:
+            changed = _set_nanite_surface_defaults(mesh, nanite) or changed
     if not changed:
         return False
     mesh.set_editor_property("nanite_settings", nanite)
@@ -2060,6 +2127,17 @@ def _uses_tree_material_preset(data: dict, mesh_path: str) -> bool:
     )
 
 
+def _uses_surface_nanite_defaults(data: dict, mesh_path: str) -> bool:
+    """True for a known material set without hair, tree or foliage."""
+    if not data or _uses_tree_material_preset(data, mesh_path):
+        return False
+    entries = [e for e in data.get("materials", []) if isinstance(e, dict)]
+    return all(
+        _master_preset(data, entry, mesh_path).get("key") not in ("hair", "tree")
+        for entry in entries or [{}]
+    )
+
+
 def _uses_verified_hair_uv_payload(data: dict, mesh_path: str) -> bool:
     """True only for tagged Hair Tool v3 data whose UV payload was authored."""
     if not isinstance(data, dict):
@@ -2096,6 +2174,19 @@ def _set_skeletal_material_nanite(mesh, data, mesh_path):
         if isinstance(entry, dict)
     )
     enabled = not _is_translucent(data)
+    # The serialized slot can already have a glass MI while the source JSON
+    # still describes an opaque base. Respect the effective MI override too.
+    if enabled:
+        _, slots = _mesh_material_entries(mesh)
+        for index, slot in enumerate(slots):
+            interface = slot.get_editor_property("material_interface")
+            if interface is None:
+                continue
+            blend = interface.get_blend_mode()
+            if blend not in (unreal.BlendMode.BLEND_OPAQUE, unreal.BlendMode.BLEND_MASKED):
+                _log(f"  Skeletal Nanite disabled for slot {index} ({blend}): {mesh_path}")
+                enabled = False
+                break
     if uses_hair:
         enabled = enabled and bool(
             mesh.get_editor_property("nanite_settings").get_editor_property("enabled")
@@ -2109,7 +2200,8 @@ def _set_skeletal_material_nanite(mesh, data, mesh_path):
         and _uses_tree_material_preset(data, mesh_path)
         else None
     )
-    return _set_nanite(mesh, enabled, voxelize)
+    surface = _uses_surface_nanite_defaults(data, mesh_path)
+    return _set_nanite(mesh, enabled, voxelize, None, None, surface)
 
 
 def _load_master_material(preset: dict):
@@ -2846,18 +2938,74 @@ def _slot_index_for_entry(mesh, entry: dict, mat_name: str):
     candidates = _entry_slot_match_names(entry, mat_name)
     if not candidates:
         return None
-    candidate_set = set(candidates)
-    candidate_folded = {name.casefold() for name in candidates}
+    # Declared FBX slots outrank the material currently occupying a slot.
+    # Reimports can leave the desired MI on another, unrelated slot.
     _property_name, material_entries = _mesh_material_entries(mesh)
-    for i, material_entry in enumerate(material_entries):
-        slot_names = _static_material_name_values(material_entry)
-        if any(name in candidate_set for name in slot_names):
-            return i
-    for i, material_entry in enumerate(material_entries):
-        slot_names = _static_material_name_values(material_entry)
-        if any(str(name).casefold() in candidate_folded for name in slot_names):
-            return i
+    explicit = _entry_slot_display_name(entry, "")
+    if explicit:
+        candidates = [explicit] + [v for v in candidates if v != explicit]
+    slots = []
+    for material_entry in material_entries:
+        names = []
+        for prop in ("material_slot_name", "imported_material_slot_name"):
+            try:
+                name = material_entry.get_editor_property(prop)
+            except Exception:
+                continue
+            if name:
+                names.append(str(name))
+        slots.append(names)
+    for by_slot in (True, False):
+        groups = slots if by_slot else [_static_material_name_values(e) for e in material_entries]
+        for exact in (True, False):
+            for candidate in candidates:
+                matches = [i for i, names in enumerate(groups) if any(
+                    candidate == name if exact else candidate.casefold() == str(name).casefold()
+                    for name in names)]
+                if matches:
+                    # Prefer agreement on both current and imported names. The JSON
+                    # index may be local to a child of a combined FBX.
+                    return max(matches, key=lambda i: sum(
+                        candidate.casefold() == str(n).casefold() for n in groups[i]))
     return None
+
+
+def _fallback_slot_index(entry: dict, claimed_slots):
+    """JSON slot index for an unmatched entry, unless another entry owns it by name.
+
+    A FabricTwoSided back material has no section of its own once Solidify is
+    off for export; without this guard it fell back onto the front section's
+    slot and replaced the front MI with the back MI.
+    """
+    index = int(entry.get("slot_index", 0))
+    return None if index in claimed_slots else index
+
+
+def _drop_backface_slot_collisions(materials, name_matched_slots):
+    """Unmatch a back material whose slot also matched its two-sided front.
+
+    The front FabricTwoSided MI already carries the backface textures. A
+    reimported slot can keep the front name in one name field and the back
+    name in another, so both entries matched the same section and the back MI
+    replaced the front one.
+    """
+    backface_names = {
+        str(entry.get("backface_material") or "")
+        for entry in materials
+        if entry.get("backface_material") and entry.get("backface_material") != entry.get("name")
+    }
+    for index, entry in enumerate(materials):
+        slot = name_matched_slots[index]
+        if slot is None or str(entry.get("name", "")) not in backface_names:
+            continue
+        if any(
+            other != index
+            and name_matched_slots[other] == slot
+            and str(materials[other].get("name", "")) not in backface_names
+            for other in range(len(materials))
+        ):
+            name_matched_slots[index] = None
+    return name_matched_slots
 
 
 def _sync_fbx_duplicate_material_slots(mesh, data):
@@ -3241,6 +3389,12 @@ def _normalize_skeletal_material_slots(mesh, assignments: dict) -> bool:
                 break
     materials_changed = not unchanged
     section_remap = _complete_skeletal_section_remap(material_entries, ordered)
+    mapped = {old for old, _new in section_remap}
+    if any(i not in mapped and slot.get_editor_property("material_interface") is not None
+           for i, slot in enumerate(material_entries)):
+        # A partial handoff must not truncate unclaimed skeletal sections.
+        _warn("  preserving unmatched skeletal material slots; skipping compaction")
+        return False
     # The sidecar is the canonical slot domain.  Reimport can append duplicate
     # FBX slots, and retaining those indices makes every later Assembly build
     # treat the drift as authored data.  Compact first, then remap every proven
@@ -3305,10 +3459,12 @@ def _assign_layer_zero_textures(
     mi,
     param_tex_map: dict,
     clear_missing_managed: bool = False,
+    failed_roles=(),
 ) -> bool:
     """Fallback for stale editors: Python can address only material layer index 0."""
     changed = False
-    accepted_names = set()
+    # Failed source imports are distinct from stale overrides rejected by a setter.
+    accepted_names = set(failed_roles)
     association = unreal.MaterialParameterAssociation.LAYER_PARAMETER
     for param, tex_path in param_tex_map.items():
         try:
@@ -3411,6 +3567,7 @@ def _import_layer_textures(
     layer_maps = []
     for layer in layers:
         param_tex_map = {}
+        failed_roles = set()
         for texture in layer.get("textures", []):
             param = texture.get("param")
             tex_path = _import_texture(
@@ -3426,11 +3583,14 @@ def _import_layer_textures(
             )
             if tex_path and param in KNOWN_PARAMS:
                 param_tex_map[param] = tex_path
+            elif param in KNOWN_PARAMS:
+                failed_roles.add(param)
         layer_maps.append(
             {
                 "name": layer.get("name", "Base"),
                 "index": int(layer.get("index", len(layer_maps))),
                 "textures": param_tex_map,
+                **({"failed_roles": sorted(failed_roles)} if failed_roles else {}),
             }
         )
     return layer_maps
@@ -3466,6 +3626,8 @@ def reimport_textures_from_json(json_path: str) -> int:
     imported = 0
     seen = set()
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # BAT variants only reference their parent's maps.
         preset = _master_preset(data, entry)
         for layer in _entry_layers(entry, preset):
             for texture in layer.get("textures", []):
@@ -3503,7 +3665,11 @@ def _assign_surface_layer_textures(
     helper = getattr(unreal, "CodexMaterialToolsLibrary", None)
     if helper and hasattr(helper, "set_material_instance_layer_texture_parameter_value"):
         changed = False
-        keep_bindings = set()
+        keep_bindings = {
+            (str(name), "LAYER_PARAMETER", int(layer.get("index", 0)))
+            for layer in layer_maps
+            for name in layer.get("failed_roles", ())
+        }
         layer_indices = {
             int(layer.get("index", 0)) for layer in layer_maps
         }
@@ -3549,14 +3715,16 @@ def _assign_surface_layer_textures(
 
     if len(layer_maps) > 1 or any(int(layer.get("index", 0)) != 0 for layer in layer_maps):
         _warn("  indexed layer helper missing; assigning only layer[0] textures")
-    first_layer = next(
-        (layer.get("textures", {}) for layer in layer_maps if int(layer.get("index", 0)) == 0),
-        {},
-    )
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        return False
+    base = base or {}
+    first_layer = base.get("textures", {})
     return _assign_layer_zero_textures(
         mi,
         first_layer,
         clear_missing_managed=clear_missing_managed,
+        failed_roles=base.get("failed_roles", ()),
     )
 
 
@@ -3575,7 +3743,10 @@ def _assign_flat_textures(
     clear_missing_managed: bool = False,
 ) -> bool:
     changed = False
-    keep_names = set()
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        return False
+    keep_names = {param_map[k] for k in (base or {}).get("failed_roles", ()) if param_map.get(k)}
     for layer_param, tex_path in _first_layer_textures(layer_maps).items():
         flat_param = param_map.get(layer_param)
         if not flat_param:
@@ -4098,6 +4269,292 @@ def _call_set_material_instance_background_layer(helper, mi, layer_asset):
     return (changed if verified is None else verified), errors
 
 
+def _refresh_generated_prop_layer_textures(mi, mat_base, layer_maps, preset, entry):
+    """Refresh verified sidecar roles on the canonical generated prop pair only."""
+    ownership = entry.get("material_instance_ownership") or entry.get("material_ownership")
+    if (
+        preset.get("key") != "prop"
+        or preset.get("assignment") != "material_layer_instance"
+        or ownership
+        or _entry_target_material_path(entry)
+    ):
+        return False
+
+    layer_path = _layer_instance_path(mat_base, preset, {})
+    parent_layer = _layer_parent_path(preset, {})
+    if (
+        not layer_path or not parent_layer
+        or _layer_instance_path(mat_base, preset, entry) != layer_path
+        or _layer_parent_path(preset, entry) != parent_layer
+    ):
+        return False
+
+    def package_path(asset):
+        return asset.get_path_name().split(".", 1)[0] if asset is not None else ""
+
+    expected_mi = f"{preset['mi_folder'].rstrip('/')}/MI_{mat_base}"
+    if (
+        package_path(mi) != expected_mi
+        or package_path(mi.get_editor_property("parent")) != preset.get("master")
+    ):
+        return False
+
+    requested = _first_layer_textures(layer_maps)
+    remap = _layer_texture_remap(preset, {})
+    declarations = {
+        item["param"]: item
+        for layer in _entry_layers(entry, preset) if int(layer.get("index", 0)) == 0
+        for item in layer.get("textures", [])
+        if item.get("param") in remap
+    }
+    if not declarations:
+        return False
+
+    helper = getattr(unreal, "CodexMaterialToolsLibrary", None)
+    if not all(callable(getattr(helper, name, None)) for name in (
+        "dump_material_layers", "create_or_update_material_layer_instance",
+        "save_asset_package_without_thumbnail",
+    )):
+        return False
+    try:
+        returned_ok, report_text, errors = _unreal_helper_result_parts(
+            helper.dump_material_layers(mi.get_path_name())
+        )
+        report = json.loads(report_text)
+        if errors or not report.get("ok", returned_ok):
+            return False
+        background = next((row for row in report.get("layers", []) if row.get("index") == 0), {})
+        background_path = str(background.get("path") or "").split(".", 1)[0]
+        if not background.get("enabled") or background_path != layer_path:
+            return False
+
+        layer_asset = unreal.load_asset(layer_path)
+        if not isinstance(layer_asset, unreal.MaterialFunctionMaterialLayerInstance):
+            return False
+        if package_path(layer_asset.get_editor_property("parent")) != parent_layer:
+            return False
+        protected_roles = {
+            name for name, association, index in (
+                _texture_parameter_binding(value)
+                for value in mi.get_editor_property("texture_parameter_values")
+            )
+            if association == "GLOBAL_PARAMETER" or (association == "LAYER_PARAMETER" and index == 0)
+        }
+        current = {
+            name: package_path(value.get_editor_property("parameter_value"))
+            for value in layer_asset.get_editor_property("texture_parameter_values")
+            for name, association, index in [_texture_parameter_binding(value)]
+            if association == "GLOBAL_PARAMETER" and index == -1
+        }
+    except Exception as exc:
+        _warn(f"  existing MYI bindings could not be verified: {layer_path} ({exc})")
+        return False
+    updates = {}
+    for role, declaration in declarations.items():
+        name = remap[role]
+        texture_path = requested.get(role)
+        source = declaration.get("file")
+        if not texture_path or not source or not os.path.isfile(source):
+            _warn(
+                f"  {layer_path}: {role} texture could not be verified from "
+                f"{source or declaration.get('asset_name')}; "
+                f"previous binding retained: {current.get(name) or '<parent default>'}"
+            )
+        elif name not in protected_roles and current.get(name) != texture_path.split(".", 1)[0]:
+            updates[name] = texture_path
+    if not updates:
+        return False
+
+    _checkout_material_assets_if_needed((expected_mi, layer_path))
+    ok, errors, _report = _call_create_or_update_layer_instance(
+        helper, parent_layer, layer_path, updates
+    )
+    if not ok or errors:
+        raise RuntimeError(f"generated MYI texture refresh failed: {layer_path} ({errors})")
+    _save_layer_backed_material(helper, mi, layer_asset, layer_path)
+    _log(f"  refreshed generated MYI texture bindings: {layer_path} ({', '.join(updates)})")
+    return True
+
+
+def _save_layer_backed_material(helper, mi, layer_asset, layer_path):
+    safe_save = getattr(helper, "save_asset_package_without_thumbnail", None)
+    if callable(safe_save):
+        # Flush the function parameters before the owning MI rebuilds its render cache.
+        unreal.MaterialEditingLibrary.update_material_function(layer_asset)
+        if not safe_save(layer_asset):
+            raise RuntimeError(f"material layer refresh save failed: {layer_path}")
+        unreal.MaterialEditingLibrary.update_material_instance(mi)
+        if not safe_save(mi):
+            raise RuntimeError(f"layer-backed material refresh save failed: {mi.get_path_name()}")
+        _log(f"  layer-backed MI render parameters refreshed: {mi.get_path_name()}")
+        return True
+    return False
+
+
+def _bat_layer_maps(layer):
+    maps = {}
+    for value in layer.get_editor_property("texture_parameter_values"):
+        role, association, index = _texture_parameter_binding(value)
+        if (association, index) != ("GLOBAL_PARAMETER", -1) or role in maps:
+            raise RuntimeError(f"Ambiguous BAT texture role: {role}")
+        texture = value.get_editor_property("parameter_value")
+        if not _is_texture2d(texture):
+            raise RuntimeError(f"Missing BAT Texture2D: {role}")
+        maps[role] = texture.get_path_name().split(".", 1)[0]
+    return maps
+
+
+def _bat_texture_record(path, item):
+    """Bind the exact original import filename and digest to the same source record."""
+    asset_data = unreal.EditorAssetLibrary.find_asset_data(path)
+    try:
+        sources = json.loads(_asset_data_tag_value(asset_data, "AssetImportData"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"BAT import metadata missing: {path}") from exc
+    if isinstance(sources, dict):
+        sources = [sources]
+    if not isinstance(sources, list) or len(sources) != 1 or not isinstance(sources[0], dict):
+        raise RuntimeError(f"Ambiguous BAT import metadata: {path}")
+    imported = str(sources[0].get("RelativeFilename") or "")
+    requested = str(item.get("file") or "")
+    digest = str(sources[0].get("FileMD5") or "").lower()
+    if (path.rsplit("/", 1)[-1] != item.get("asset_name")
+            or not os.path.isabs(imported) or not os.path.isabs(requested)
+            or os.path.normcase(os.path.normpath(imported)) != os.path.normcase(os.path.normpath(requested))
+            or not re.fullmatch(r"[0-9a-f]{32}", digest) or digest == "0" * 32):
+        raise RuntimeError(f"BAT source texture mismatch: {path} ({imported!r} vs {requested!r})")
+    return {"package": path, "source_file": imported, "imported_md5": digest,
+            "library_md5": _file_md5(requested)}
+
+
+def _bat_global_tint_matches(mi, tint):
+    # The master owns the global vector. A layer-local value or a default of the
+    # same color is not evidence that the authored override reached this MI.
+    values = [v.get_editor_property("parameter_value")
+              for v in mi.get_editor_property("vector_parameter_values")
+              if _texture_parameter_binding(v) == ("Albedo Tint", "GLOBAL_PARAMETER", -1)]
+    if len(values) != 1:
+        return False
+    effective = unreal.MaterialEditingLibrary.get_material_instance_vector_parameter_value(mi, "Albedo Tint")
+    for color in (values[0], effective):
+        channels = color if isinstance(color, (tuple, list)) else [getattr(color, c) for c in "rgba"]
+        if len(channels) != 4 or not all(abs(a - b) <= 1e-6 for a, b in zip(channels, tint)):
+            return False
+    return True
+
+
+def apply_layerblend_tint_variant(entry, *, inherit_imported_textures=None, report=None):
+    """Apply a BAT tint to the MI. Only explicit inheritance accepts changed source bytes."""
+    if inherit_imported_textures is None:
+        inherit_imported_textures = entry.get("inherit_imported_textures", False)
+    if type(inherit_imported_textures) is not bool:
+        raise ValueError("inherit_imported_textures must be a boolean")
+    if report is None:
+        report = {}
+    preset = _master_preset({}, entry)
+    source = str(entry.get("tiling_parent_material") or "")
+    name = str(entry.get("name") or "")
+    layer = entry.get("material_layer") or {}
+    tint = (layer.get("vector_parameters") or {}).get("Albedo Tint")
+    if (preset["key"] != "layer" or entry.get("translucent")
+            or not re.fullmatch(r"M_LayerBlend_[A-Za-z0-9_]+_[0-9]{2}", source)
+            or not re.fullmatch(re.escape(source) + r"_(?!00)[0-9]{2}", name)
+            or _entry_target_material_path(entry) or _entry_instance_profile(entry)
+            or not _entry_manages_existing_material_instance(entry)
+            or not isinstance(tint, (list, tuple)) or len(tint) != 4
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in tint)):
+        raise ValueError(f"Invalid LayerBlend tint variant: {name}")
+
+    def package(asset):
+        return asset.get_path_name().split(".", 1)[0] if asset else ""
+
+    def paths(material):
+        base = _material_instance_base_name(material)
+        return f"{preset['mi_folder']}/MI_{base}", _layer_instance_path(base, preset, {})
+
+    source_mi, source_layer = paths(source)
+    mi_path, layer_path = paths(name)
+    if layer.get("instance_path") != layer_path or layer.get("parent") != preset["layer_parent"]:
+        raise ValueError(f"Unexpected BAT variant layer path: {name}")
+    helper = unreal.CodexMaterialToolsLibrary
+    original = _load_exact_material_instance(source_mi)
+    original_layer = unreal.load_asset(source_layer)
+    if (package(original) != source_mi or package(original_layer) != source_layer
+            or package(original.get_editor_property("parent")) != preset["master"]
+            or package(original_layer.get_editor_property("parent")) != preset["layer_parent"]
+            or not _material_instance_background_matches(helper, original, original_layer)):
+        raise RuntimeError(f"BAT source layer mismatch: {source_mi}")
+
+    # Do not route a tint edit through _import_texture: that path can reconfigure
+    # or replace even an existing shared Texture2D. Verify the actual MYI bindings.
+    maps = _bat_layer_maps(original_layer)
+    declarations = _entry_layers(entry, preset)
+    if (len(declarations) != 1 or declarations[0]["index"] != 0
+            or set(maps) != {"Albedo", "Extra", "Normal", "Height"}
+            or len(declarations[0]["textures"]) != len(maps)
+            or {item["param"] for item in declarations[0]["textures"]} != set(maps)):
+        raise RuntimeError(f"BAT source map roles mismatch: {source_layer}")
+    textures = {item["param"]: _bat_texture_record(maps[item["param"]], item)
+                for item in declarations[0]["textures"]}
+    mismatches = [role for role, row in textures.items() if row["imported_md5"] != row["library_md5"]]
+    report.update(mi=mi_path, myi=layer_path, textures=textures, md5_mismatches=mismatches,
+                  inherit_imported_textures=inherit_imported_textures, tint=list(tint), changed=False)
+    if mismatches and not inherit_imported_textures:
+        raise RuntimeError(f"BAT source texture MD5 mismatch: {source_layer} {mismatches}")
+    for role in mismatches:
+        _log(f"  BAT inheriting imported {role}: {json.dumps(textures[role], ensure_ascii=False)}")
+
+    targets = {}
+    for path, parent in ((mi_path, preset["master"]), (layer_path, preset["layer_parent"])):
+        if unreal.EditorAssetLibrary.does_asset_exist(path):
+            asset = unreal.load_asset(path)
+            if package(asset) != path or package(asset.get_editor_property("parent")) != parent:
+                raise RuntimeError(f"Unexpected BAT target or redirect: {path}")
+            targets[path] = asset
+    target = targets.get(layer_path)
+    layer_ready = target is not None and _bat_layer_maps(target) == maps
+    mi = targets.get(mi_path)
+    if (layer_ready and mi is not None and _material_instance_background_matches(helper, mi, target)
+            and _bat_global_tint_matches(mi, tint)):
+        return mi
+    _checkout_material_assets_if_needed((mi_path,) if layer_ready else (mi_path, layer_path))
+    mi, _, _, _ = _load_or_copy_target_material(
+        unreal.AssetToolsHelpers.get_asset_tools(), mi_path, source_mi,
+        create_if_missing=_entry_create_if_missing(entry, preset),
+    )
+    if package(mi) != mi_path:
+        raise RuntimeError(f"BAT material copy failed: {mi_path}")
+
+    if not layer_ready:
+        ok, errors, layer_report = _call_create_or_update_layer_instance(
+            helper, preset["layer_parent"], layer_path, maps,
+        )
+        if not ok or errors:
+            raise RuntimeError(f"BAT layer update failed: {layer_path} {errors}")
+        if layer_report.get("created"):
+            _mark_new_asset_for_add(layer_path, "material layer instance")
+        target = unreal.load_asset(layer_path)
+        if (package(target) != layer_path or package(target.get_editor_property("parent")) != preset["layer_parent"]
+                or _bat_layer_maps(target) != maps):
+            raise RuntimeError(f"BAT target layer verification failed: {layer_path}")
+    if not _material_instance_background_matches(helper, mi, target):
+        ok, errors = _call_set_material_instance_background_layer(helper, mi, target)
+        if not ok or errors or not _material_instance_background_matches(helper, mi, target):
+            raise RuntimeError(f"BAT material background update failed: {mi_path} {errors}")
+    # Blender carries this value inside the layer intent, but M_LayerBlend
+    # exposes Albedo Tint globally. MY_Mesh_UV0 only accepts the texture maps.
+    library = unreal.MaterialEditingLibrary
+    if library.set_material_instance_vector_parameter_value(mi, "Albedo Tint", _linear_color(tint)) is False:
+        raise RuntimeError(f"BAT global Albedo Tint unavailable: {mi_path}")
+    library.update_material_instance(mi)
+    if not _bat_global_tint_matches(mi, tint):
+        raise RuntimeError(f"BAT global Albedo Tint verification failed: {mi_path}")
+    if not helper.save_asset_package_without_thumbnail(mi):
+        raise RuntimeError(f"BAT material save failed: {mi_path}")
+    report["changed"] = True
+    return mi
+
+
 def _assign_material_layer_instance(
     mi,
     mat_base: str,
@@ -4191,18 +4648,31 @@ def _assign_material_layer_instance(
                 )
             raise
 
+    # A declared role whose import failed is distinct from one removed from the sidecar.
+    declared_params = {
+        remap[item["param"]]
+        for layer in _entry_layers(entry, preset) if int(layer.get("index", 0)) == 0
+        for item in layer.get("textures", []) if item.get("param") in remap
+    }
+    unresolved_params = declared_params - set(texture_params)
+    retained_params = set(texture_params) | unresolved_params
+    if unresolved_params:
+        _warn(
+            f"  {layer_path}: unresolved declared texture roles "
+            f"{', '.join(sorted(unresolved_params))}; existing bindings retained"
+        )
     layer_overrides_pruned = False
-    if clear_missing_managed:
+    if clear_missing_managed and (not layer_maps or any(int(layer.get("index", 0)) == 0 for layer in layer_maps)):
         layer_overrides_pruned = _prune_managed_texture_parameter_overrides(
             layer_asset,
             set(remap.values()),
-            set(texture_params),
+            retained_params,
             update=False,
             managed_bindings={
                 (name, "GLOBAL_PARAMETER", -1) for name in remap.values()
             },
             keep_bindings={
-                (name, "GLOBAL_PARAMETER", -1) for name in texture_params
+                (name, "GLOBAL_PARAMETER", -1) for name in retained_params
             },
         )
         if layer_overrides_pruned:
@@ -4243,7 +4713,7 @@ def _assign_material_layer_instance(
     overrides_pruned = _prune_managed_texture_parameter_overrides(
         mi,
         managed_mi_names,
-        set(),
+        unresolved_params,
         update=False,
     )
     changed, background_errors = _call_set_material_instance_background_layer(
@@ -4262,18 +4732,7 @@ def _assign_material_layer_instance(
     # changed parameter values still require rebuilding the owning MI's cached
     # render parameters/permutation; otherwise the viewport keeps parent defaults.
     # Save directly to avoid the newly-created MYI thumbnail path on UE 5.8.
-    safe_save = getattr(helper, "save_asset_package_without_thumbnail", None)
-    if callable(safe_save):
-        # Refresh the function instance first. Updating only the owning MI leaves
-        # stale compiled MYI texture/sampler state (including VT aspect ratios).
-        unreal.MaterialEditingLibrary.update_material_function(layer_asset)
-        if not safe_save(layer_asset):
-            raise RuntimeError(f"material layer refresh save failed: {layer_path}")
-        unreal.MaterialEditingLibrary.update_material_instance(mi)
-        if not safe_save(mi):
-            raise RuntimeError(f"layer-backed material refresh save failed: {mi.get_path_name()}")
-        changed = True
-        _log(f"  layer-backed MI render parameters refreshed: {mi.get_path_name()}")
+    changed |= _save_layer_backed_material(helper, mi, layer_asset, layer_path)
     _log(f"  background MYI <- {layer_path}")
     return changed
 
@@ -4592,7 +5051,10 @@ def _assign_hair_tool_parameters(
     clear_missing_managed: bool = False,
 ) -> bool:
     changed = False
-    keep_texture_names = set()
+    base = next((layer for layer in layer_maps if int(layer.get("index", 0)) == 0), None)
+    if base is None and layer_maps:
+        clear_missing_managed = False
+    keep_texture_names = set((base or {}).get("failed_roles", ()))
     for param, tex_path in _first_layer_textures(layer_maps).items():
         try:
             texture = unreal.load_asset(tex_path)
@@ -4871,6 +5333,8 @@ def _material_pipeline_mutation_paths(mesh_path: str, data: dict) -> list:
     """Resolve existing packages the current material contract may mutate."""
     paths = [mesh_path]
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # apply_layerblend_tint_variant checks out just its own MI/MYI.
         mat_name = str(entry.get("name", ""))
         if entry.get("translucent"):
             continue
@@ -4943,12 +5407,14 @@ def _material_pipeline_mutation_paths(mesh_path: str, data: dict) -> list:
 
 
 def _checkout_material_pipeline_assets(mesh_path: str, data: dict) -> list:
+    return _checkout_material_assets_if_needed(_material_pipeline_mutation_paths(mesh_path, data))
+
+
+def _checkout_material_assets_if_needed(paths) -> list:
     existing = []
-    for path in _material_pipeline_mutation_paths(mesh_path, data):
-        if (
-            path in _CHECKED_OUT_MATERIAL_PIPELINE_ASSETS
-            or not unreal.EditorAssetLibrary.does_asset_exist(path)
-        ):
+    for path in paths:
+        # A submit or revert can invalidate an earlier checkout in the same editor.
+        if path in existing or not unreal.EditorAssetLibrary.does_asset_exist(path):
             continue
         if _material_asset_needs_checkout(path):
             existing.append(path)
@@ -5007,6 +5473,8 @@ def preflight_mesh_materials(
 
     mutable_layer_entries = []
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # Never normalize the shared master for a BAT tint.
         preset = _master_preset(data, entry, mesh_path)
         if preset.get("assignment") != "material_layer_instance":
             continue
@@ -5181,8 +5649,10 @@ def process_mesh(
     # (JSON 이 없으면 불투명으로 가정 → 켬. 반투명으로 판정되면 이미 켜져 있어도 끈다.)
     if ENABLE_NANITE:
         nanite_enabled = not _is_translucent(data)
-        if isinstance(mesh, unreal.StaticMesh) and _set_nanite(mesh, nanite_enabled):
-            save_mesh_asset()
+        if isinstance(mesh, unreal.StaticMesh):
+            surface = _uses_surface_nanite_defaults(data, mesh_path)
+            if _set_nanite(mesh, nanite_enabled, None, None, None, surface):
+                save_mesh_asset()
         elif _is_skeletal_mesh(mesh):
             if _set_skeletal_material_nanite(mesh, data, mesh_path):
                 save_mesh_asset()
@@ -5211,6 +5681,15 @@ def process_mesh(
     tex_cache_before = dict(tex_cache)
     skeletal_slot_assignments = {}
 
+    # Name matches are resolved before any slot is renamed, so a fallback can
+    # tell which slots already belong to another authored material.
+    name_matched_slots = [
+        _slot_index_for_entry(mesh, entry, str(entry.get("name", "")))
+        for entry in data.get("materials", [])
+    ]
+    _drop_backface_slot_collisions(data.get("materials", []), name_matched_slots)
+    claimed_slots = {index for index in name_matched_slots if index is not None}
+
     for entry_index, entry in enumerate(data.get("materials", [])):
         mat_name = str(entry.get("name", ""))
         slot_name = _entry_slot_display_name(entry, mat_name)
@@ -5220,12 +5699,27 @@ def process_mesh(
             continue
 
         # 실제 슬롯을 머티리얼 이름으로 매칭(Empty 결합 export 대응). 없으면 JSON slot_index 로 폴백.
-        slot_index = _slot_index_for_entry(mesh, entry, mat_name)
+        slot_index = name_matched_slots[entry_index]
         if slot_index is None:
             if entry.get("slot_match_required"):
                 _warn(f"  slot not found for target-only material '{mat_name}' -> skip")
                 continue
-            slot_index = int(entry.get("slot_index", 0))
+            slot_index = _fallback_slot_index(entry, claimed_slots)
+            if slot_index is None:
+                _warn(
+                    f"  slot not found for '{mat_name}'; JSON slot[{entry.get('slot_index', 0)}] "
+                    "belongs to another material -> skip"
+                )
+                continue
+
+        if entry.get("tiling_parent_material"):
+            assigned = apply_layerblend_tint_variant(entry)
+            if _is_skeletal_mesh(mesh):
+                skeletal_slot_assignments[slot_index] = (slot_name, assigned)
+            claimed_slots.add(slot_index)
+            if _assign_slot(mesh, slot_index, assigned, slot_name):
+                changed = True
+            continue
 
         # Explicit artist-owned assignments can reference a base Material as
         # well as an MI. Never reparent, initialize or synchronize either.
@@ -5238,6 +5732,7 @@ def process_mesh(
                 raise RuntimeError('Existing material interface missing: ' + target_material_path)
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, assigned)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, assigned, slot_name):
                 changed = True
             _log(f'  existing material retained in slot[{slot_index}]: {target_material_path}')
@@ -5259,6 +5754,7 @@ def process_mesh(
             )
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
                 changed = True
             continue
@@ -5293,6 +5789,7 @@ def process_mesh(
             _log(f"  hair slot[{slot_index}] '{mat_name}' -> {mi_path}")
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, mi, slot_name):
                 changed = True
             continue
@@ -5305,6 +5802,7 @@ def process_mesh(
                 continue
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, glass_mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, glass_mi, slot_name):
                 _log(f"  슬롯[{slot_index}] '{mat_name}' → 글래스 MI 할당(공유)")
                 changed = True
@@ -5381,6 +5879,7 @@ def process_mesh(
                 changed = True
             if _is_skeletal_mesh(mesh):
                 skeletal_slot_assignments[slot_index] = (slot_name, mi)
+            claimed_slots.add(slot_index)
             if _assign_slot(mesh, slot_index, mi, slot_name):
                 changed = True
             continue
@@ -5440,6 +5939,7 @@ def process_mesh(
                 )
                 if _is_skeletal_mesh(mesh):
                     skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+                claimed_slots.add(slot_index)
                 if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
                     changed = True
             continue
@@ -5455,9 +5955,11 @@ def process_mesh(
         )
         params_changed = False
         if reuse_unchanged:
-            _log(
-                f"  existing MI reused unchanged after texture asset sync: {mi_path}"
+            params_changed = _refresh_generated_prop_layer_textures(
+                mi, mat_base, layer_maps, preset, entry
             )
+            if not params_changed:
+                _log(f"  existing MI reused unchanged after texture asset sync: {mi_path}")
         else:
             params_changed = _assign_master_textures(
                 mi,
@@ -5489,6 +5991,7 @@ def process_mesh(
             )
         if _is_skeletal_mesh(mesh):
             skeletal_slot_assignments[slot_index] = (slot_name, assigned_mi)
+        claimed_slots.add(slot_index)
         if _assign_slot(mesh, slot_index, assigned_mi, slot_name):
             changed = True
 

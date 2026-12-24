@@ -4,6 +4,7 @@ import json
 import math
 import re
 import sys
+from contextlib import contextmanager
 
 import bpy
 from mathutils import Euler, Matrix
@@ -16,6 +17,7 @@ PREVIEW_RESTORE_KEY = 'send2ue_hair_tool_preview_restore_state'
 MATERIAL_HEIGHT_PREVIEW_RESTORE_KEY = 'send2ue_unreal_material_height_preview_restore_state'
 SOURCE_NAME_PROPERTY = '_send2ue_hair_tool_source_name'
 TEMP_PROPERTY = '_send2ue_hair_tool_temp'
+WET_VARIANT_PROPERTY = '_send2ue_hair_tool_wet_variant'
 RFAOS_NAME = 'RFAOS'
 SYSTEM_COLOR_UV_RG = 'HairTool_SystemColor_RG'
 SYSTEM_COLOR_PRESENT_ATTRIBUTE = '_htue_system_color_present'
@@ -1097,7 +1099,9 @@ def _suppress_upstream_hair(source_candidates):
 
 
 def _final_export_sources(export_collection):
-    return _suppress_upstream_hair(_export_source_candidates(export_collection))
+    from . import export_selection
+    sources = _suppress_upstream_hair(_export_source_candidates(export_collection))
+    return export_selection.order_hair_sources(sources)
 
 
 def _short_fur_material_indices(part):
@@ -1110,7 +1114,11 @@ def _short_fur_material_indices(part):
             continue
         target = str(material.get('unreal_existing_material_instance') or '').rsplit('/', 1)[-1]
         target = target.split('.', 1)[0]
-        if any(SHORT_FUR_MATERIAL.fullmatch(name.casefold()) for name in (material.name, target)):
+        # An assignment-only material can reuse a short-fur authoring
+        # profile even when its authored Unreal shader has a different name.
+        external = target and not material.get('unreal_manage_existing_material_instance')
+        source = str(material.get('unreal_hair_source_profile') or '') if external else ''
+        if any(SHORT_FUR_MATERIAL.fullmatch(name.casefold()) for name in (material.name, target, source)):
             result.add(index)
     return result
 
@@ -1255,7 +1263,7 @@ def _bake_short_fur_ao(root, source_parts):
     return growth_surfaces, growth_mirrors, short_fur_corners
 
 
-def _bake_whole_mesh_ao(prepared, source_objects, export_collection, state):
+def _bake_whole_mesh_ao(prepared, source_objects, export_collection, state, *, wet=False):
     """Keep an asset's ray targets stable across full and partial sends."""
     from . import export_selection, hair_guide_cloth
 
@@ -1299,7 +1307,8 @@ def _bake_whole_mesh_ao(prepared, source_objects, export_collection, state):
                         bpy.context.view_layer.update()
                         source.hide_set(False)
                         bpy.context.view_layer.update()
-                    cards = _evaluated_mesh_objects(source, state)
+                    with _wet_filter_state((source,), enabled=wet):
+                        cards = _evaluated_mesh_objects(source, state)
                 finally:
                     if linked_for_ao or hidden or viewport:
                         source.hide_set(hidden)
@@ -1394,6 +1403,214 @@ def suspend_bridge_ao_previews():
         pass
 
 
+def wet_strand_filters(scene_object):
+    """Find Hair Tool Strand Filters with Wet anywhere in the modifier name."""
+    filters = []
+    for modifier in scene_object.modifiers:
+        if modifier.type != 'NODES' or 'wet' not in modifier.name.casefold():
+            continue
+        group = modifier.node_group
+        if group and group.name.startswith('Hair_System_Main'):
+            # Hair Tool uses this flag to distinguish a filter from a generator.
+            use_children = group.nodes.get('Use Children')
+            if use_children and getattr(use_children, 'boolean', None) is False:
+                filters.append(modifier)
+    return filters
+
+
+@contextmanager
+def _wet_filter_state(source_objects, *, enabled):
+    changed = []
+    try:
+        for source in source_objects:
+            for modifier in wet_strand_filters(source):
+                if modifier.show_viewport != enabled:
+                    changed.append((modifier, modifier.show_viewport))
+                    modifier.show_viewport = enabled
+        if changed:
+            bpy.context.view_layer.update()
+        yield
+    finally:
+        for modifier, previous in reversed(changed):
+            modifier.show_viewport = previous
+        if changed:
+            bpy.context.view_layer.update()
+
+
+def _validate_wet_names(groups, export_collection):
+    props = bpy.context.scene.send2ue
+
+    def export_key(name):
+        return utilities.get_asset_name(name, props).casefold()
+
+    occupied = {export_key(obj.name): obj.name for obj in export_collection.all_objects}
+    for parent in groups:
+        for suffix in ('_Wet', '_Wet_GuideSim'):
+            target = parent.name + suffix
+            key = export_key(target)
+            if key in occupied:
+                raise RuntimeError(f'Wet export {target!r} conflicts with {occupied[key]!r} in Export.')
+            occupied[key] = target
+
+
+def _prepare_groups(groups, source_objects, export_collection, state, guide_cloth_enabled, *, wet=False):
+    from . import hair_guide_cloth
+
+    prepared = []
+    paired_units = {}
+    growth_baked_objects = set()
+    for asset_parent, asset_sources in groups.items():
+        base_name = asset_parent.name
+        asset_name = base_name + '_Wet' if wet else base_name
+        ao_configuration = _asset_ao_configuration(asset_parent)
+        response_contract = hair_guide_cloth.response_mask_contract(asset_parent) if guide_cloth_enabled else None
+        parts = []
+        shape_source_parts = []
+        guide_captures = []
+        guide_capture_complete = guide_cloth_enabled
+        for source_object in asset_sources:
+            if guide_cloth_enabled:
+                captured = hair_guide_cloth.capture_source(
+                    source_object, state,
+                    include_system_ao=True,
+                    ao_settings=ao_configuration,
+                    response_contract=response_contract,
+                    wet_render=wet and bool(wet_strand_filters(source_object)),
+                )
+                if captured is not None:
+                    source_parts, guide_capture = captured
+                    parts.extend(source_parts)
+                    shape_source_parts.append((source_object, source_parts))
+                    guide_captures.append(guide_capture)
+                    continue
+                guide_capture_complete = False
+            source_parts = _evaluated_mesh_objects(
+                source_object,
+                state,
+                include_system_ao=True,
+                ao_settings=ao_configuration,
+            )
+            parts.extend(source_parts)
+            shape_source_parts.append((source_object, source_parts))
+
+        if not parts:
+            if wet:
+                raise RuntimeError(f'Wet Strand Filter produced no export mesh for {base_name!r}.')
+            continue
+
+        shapes_baked = _bake_group_shape_keys(shape_source_parts)
+        growth_surfaces, growth_mirrors, short_fur_corners = _bake_short_fur_ao(asset_parent, shape_source_parts)
+
+        # Stamp each disposable part before joining: Blender fills missing
+        # SystemColor with black when only some joined parts have it.
+        for part in parts:
+            _stamp_system_color_presence(part.data)
+
+        # Individual Hair Tool AO has already been evaluated on each part.
+        temporary_object = _join_objects(parts)
+        temporary_object.name = f'{asset_name}__S2U_HAIR'
+        temporary_object.data.name = f'{asset_name}__S2U_HAIR'
+        temporary_object[SOURCE_NAME_PROPERTY] = asset_name
+        temporary_object[TEMP_PROPERTY] = True
+        if wet:
+            temporary_object[WET_VARIANT_PROPERTY] = True
+        if growth_surfaces:
+            ao = temporary_object.data.attributes.get(GROWTH_AO_ATTRIBUTE)
+            if (ao is None or ao.domain != 'CORNER' or ao.data_type != 'FLOAT'
+                    or len(ao.data) != len(temporary_object.data.loops)
+                    or sum(1 <= item.value <= 2 for item in ao.data) != short_fur_corners):
+                raise RuntimeError(f'Whole-mesh AO was lost while joining "{asset_name}".')
+            if short_fur_corners == len(ao.data):
+                growth_baked_objects.add(temporary_object)
+            temporary_object[GROWTH_AO_RECEIPT_PROPERTY] = json.dumps(growth_surfaces)
+            if growth_mirrors:
+                temporary_object[GROWTH_AO_MIRROR_PROPERTY] = json.dumps(growth_mirrors)
+        _copy_transfer_settings(temporary_object, asset_sources)
+        if shapes_baked:
+            temporary_object.ue_unique_transfer_shape_keys = False
+            temporary_object['_vdt_shape_transfer_completed'] = True
+        _link_to_export_collection(temporary_object, export_collection)
+        state['temporary_object_names'].add(temporary_object.name)
+
+        # Keep Dry in its authored hierarchy. Wet is already a complete
+        # export mesh, so keep it separate from Combine Assets' Dry group.
+        if not wet and asset_parent != asset_sources[0]:
+            world_matrix = temporary_object.matrix_world.copy()
+            temporary_object.parent = asset_parent
+            temporary_object.parent_type = 'OBJECT'
+            temporary_object.matrix_parent_inverse = (
+                asset_parent.matrix_world.inverted()
+            )
+            temporary_object.matrix_world = world_matrix
+
+        armatures = {
+            armature
+            for armature in (
+                (hair_guide_cloth.resolve_export_armature(source) if guide_cloth_enabled else _get_armature(source))
+                for source in asset_sources
+            )
+            if armature
+        }
+        if len(armatures) > 1:
+            raise RuntimeError(
+                f'Hair Tool asset "{asset_name}" is bound to multiple armatures.'
+            )
+        armature_object = next(iter(armatures), None)
+        prepared.append((
+            temporary_object, asset_parent, armature_object,
+            asset_name, guide_capture_complete, guide_captures,
+        ))
+
+    broad_targets = [entry for entry in prepared if entry[0] not in growth_baked_objects]
+    baked_objects = growth_baked_objects
+    if broad_targets:
+        baked_objects.update(_bake_whole_mesh_ao(
+            broad_targets, source_objects, export_collection, state, wet=wet,
+        ))
+    for (
+        temporary_object, asset_parent, armature_object, asset_name,
+        guide_capture_complete, guide_captures,
+    ) in prepared:
+        _preserve_per_system_ao(temporary_object, state)
+        _write_hair_tool_uvs(temporary_object.data)
+        _pack_rfaos(temporary_object.data, has_whole_mesh_ao=temporary_object in baked_objects)
+        _remove_empty_material_slots(temporary_object)
+        if armature_object:
+            _bind_export_skin(temporary_object, armature_object)
+
+        if guide_capture_complete:
+            try:
+                hair_guide_cloth.finish_asset(
+                    temporary_object, guide_captures, asset_name,
+                    armature_object, export_collection, state, source_unit=asset_parent,
+                )
+            except Exception as error:
+                # Optional cloth preparation never replaces ordinary export.
+                hair_guide_cloth.diagnostic(asset_name, str(error))
+
+        package_id = temporary_object.get(hair_guide_cloth.PACKAGE_PROPERTY)
+        if package_id:
+            paired_units[asset_parent] = hair_guide_cloth.state()['packages'][package_id]['packet']
+    return paired_units
+
+
+def _verify_wet_cloth(groups, dry_packets, wet_packets):
+    for parent in groups:
+        dry, wet = dry_packets.get(parent), wet_packets.get(parent)
+        if dry is None and wet is None:
+            continue
+        if (dry is None or wet is None
+                or dry['simulation_enabled'] != wet['simulation_enabled']):
+            raise RuntimeError(f'Wet export could not preserve the Dry Guide Cloth binding for {parent.name!r}.')
+        dry_sim, wet_sim = dry['meshes']['sim'], wet['meshes']['sim']
+        # Guide IDs are allocated per capture. Their numeric values differ,
+        # while the simulation geometry, weights and ordering must agree.
+        if any(dry_sim[field] != wet_sim[field]
+               for field in ('vertices', 'triangles', 'weights', 'authored_weights')) or (
+                   dry.get('response_mask') != wet.get('response_mask')):
+            raise RuntimeError(f'Wet export changed the Dry simulation guide for {parent.name!r}.')
+
+
 def prepare():
     """Create export-only mesh copies for Hair Tool systems in the Export collection."""
     restore_debug_view()
@@ -1440,135 +1657,34 @@ def prepare():
     bpy.app.driver_namespace[STATE_KEY] = state
 
     try:
-        grouped_sources = {}
+        groups = {}
         for source_object in source_objects:
-            grouped_sources.setdefault(
+            groups.setdefault(
                 _asset_group_key(source_object, export_collection),
                 [],
             ).append(source_object)
 
-        prepared = []
-        growth_baked_objects = set()
-        for asset_parent, asset_sources in grouped_sources.items():
-            ao_configuration = _asset_ao_configuration(asset_parent)
-            response_contract = hair_guide_cloth.response_mask_contract(asset_parent) if guide_cloth_enabled else None
-            parts = []
-            shape_source_parts = []
-            guide_captures = []
-            guide_capture_complete = guide_cloth_enabled
-            for source_object in asset_sources:
-                if guide_cloth_enabled:
-                    captured = hair_guide_cloth.capture_source(
-                        source_object, state,
-                        include_system_ao=True,
-                        ao_settings=ao_configuration,
-                        response_contract=response_contract,
-                    )
-                    if captured is not None:
-                        source_parts, guide_capture = captured
-                        parts.extend(source_parts)
-                        shape_source_parts.append((source_object, source_parts))
-                        guide_captures.append(guide_capture)
-                        continue
-                    guide_capture_complete = False
-                source_parts = _evaluated_mesh_objects(
-                    source_object,
-                    state,
-                    include_system_ao=True,
-                    ao_settings=ao_configuration,
+        manager = bpy.context.window_manager
+        cloth_only_units = set()
+        for key in ('send2ue_response_only_units', 'send2ue_simulation_only_units'):
+            if manager.get(key):
+                cloth_only_units.update(json.loads(manager[key]))
+        wet_groups = {
+            parent: sources
+            for parent, sources in groups.items()
+            if parent.name not in cloth_only_units and any(wet_strand_filters(obj) for obj in sources)
+        }
+        if wet_groups:
+            _validate_wet_names(wet_groups, export_collection)
+        with _wet_filter_state(source_objects, enabled=False):
+            dry_packets = _prepare_groups(groups, source_objects, export_collection, state, guide_cloth_enabled)
+        if wet_groups:
+            wet_sources = [obj for sources in wet_groups.values() for obj in sources]
+            with _wet_filter_state(wet_sources, enabled=True):
+                wet_packets = _prepare_groups(
+                    wet_groups, source_objects, export_collection, state, guide_cloth_enabled, wet=True,
                 )
-                parts.extend(source_parts)
-                shape_source_parts.append((source_object, source_parts))
-
-            if not parts:
-                continue
-
-            shapes_baked = _bake_group_shape_keys(shape_source_parts)
-            growth_surfaces, growth_mirrors, short_fur_corners = _bake_short_fur_ao(asset_parent, shape_source_parts)
-
-            # Stamp each disposable part before joining: Blender fills missing
-            # SystemColor with black when only some joined parts have it.
-            for part in parts:
-                _stamp_system_color_presence(part.data)
-
-            # Individual Hair Tool AO has already been evaluated on each part.
-            temporary_object = _join_objects(parts)
-            asset_name = asset_parent.name if asset_parent != asset_sources[0] else asset_sources[0].name
-            temporary_object.name = f'{asset_name}__S2U_HAIR'
-            temporary_object.data.name = f'{asset_name}__S2U_HAIR'
-            temporary_object[SOURCE_NAME_PROPERTY] = asset_name
-            temporary_object[TEMP_PROPERTY] = True
-            if growth_surfaces:
-                ao = temporary_object.data.attributes.get(GROWTH_AO_ATTRIBUTE)
-                if (ao is None or ao.domain != 'CORNER' or ao.data_type != 'FLOAT'
-                        or len(ao.data) != len(temporary_object.data.loops)
-                        or sum(1 <= item.value <= 2 for item in ao.data) != short_fur_corners):
-                    raise RuntimeError(f'Whole-mesh AO was lost while joining "{asset_name}".')
-                if short_fur_corners == len(ao.data):
-                    growth_baked_objects.add(temporary_object)
-                temporary_object[GROWTH_AO_RECEIPT_PROPERTY] = json.dumps(growth_surfaces)
-                if growth_mirrors:
-                    temporary_object[GROWTH_AO_MIRROR_PROPERTY] = json.dumps(growth_mirrors)
-            _copy_transfer_settings(temporary_object, asset_sources)
-            if shapes_baked:
-                temporary_object.ue_unique_transfer_shape_keys = False
-                temporary_object['_vdt_shape_transfer_completed'] = True
-            _link_to_export_collection(temporary_object, export_collection)
-            state['temporary_object_names'].add(temporary_object.name)
-
-            # Keep the export copy in the same hierarchy as the source asset.
-            if asset_parent != asset_sources[0]:
-                world_matrix = temporary_object.matrix_world.copy()
-                temporary_object.parent = asset_parent
-                temporary_object.parent_type = 'OBJECT'
-                temporary_object.matrix_parent_inverse = (
-                    asset_parent.matrix_world.inverted()
-                )
-                temporary_object.matrix_world = world_matrix
-
-            armatures = {
-                armature
-                for armature in (
-                    (hair_guide_cloth.resolve_export_armature(source) if guide_cloth_enabled else _get_armature(source))
-                    for source in asset_sources
-                )
-                if armature
-            }
-            if len(armatures) > 1:
-                raise RuntimeError(
-                    f'Hair Tool asset "{asset_name}" is bound to multiple armatures.'
-                )
-            armature_object = next(iter(armatures), None)
-            prepared.append((
-                temporary_object, asset_parent, armature_object,
-                asset_name, guide_capture_complete, guide_captures,
-            ))
-
-        broad_targets = [entry for entry in prepared if entry[0] not in growth_baked_objects]
-        baked_objects = growth_baked_objects
-        if broad_targets:
-            baked_objects.update(_bake_whole_mesh_ao(broad_targets, source_objects, export_collection, state))
-        for (
-            temporary_object, _asset_parent, armature_object, asset_name,
-            guide_capture_complete, guide_captures,
-        ) in prepared:
-            _preserve_per_system_ao(temporary_object, state)
-            _write_hair_tool_uvs(temporary_object.data)
-            _pack_rfaos(temporary_object.data, has_whole_mesh_ao=temporary_object in baked_objects)
-            _remove_empty_material_slots(temporary_object)
-            if armature_object:
-                _bind_export_skin(temporary_object, armature_object)
-
-            if guide_capture_complete:
-                try:
-                    hair_guide_cloth.finish_asset(
-                        temporary_object, guide_captures, asset_name,
-                        armature_object, export_collection, state,
-                    )
-                except Exception as error:
-                    # Optional cloth preparation never replaces ordinary export.
-                    hair_guide_cloth.diagnostic(asset_name, str(error))
-
+            _verify_wet_cloth(wet_groups, dry_packets, wet_packets)
     except Exception:
         cleanup()
         raise

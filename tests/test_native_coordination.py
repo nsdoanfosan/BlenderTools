@@ -278,7 +278,7 @@ class NativeOperatorTests(unittest.TestCase):
                    bpy=self.bpy, queue=queue, os=os, unreal=UNREAL, coordination=COORD,
                    utilities=self.utilities, export=self.export,
                    ToolInfo=types.SimpleNamespace(EXECUTION_QUEUE=types.SimpleNamespace(value="jobs")),
-                   grouppro_export=mock.Mock(), preview_modifier_guard=mock.Mock(),
+                   park_spline_export=mock.Mock(), grouppro_export=mock.Mock(), preview_modifier_guard=mock.Mock(),
                    armature_modifier_fix=mock.Mock(), hair_tool_export=mock.Mock(),
                    extension=mock.Mock(), ExtensionTasks=types.SimpleNamespace(POST_OPERATION=types.SimpleNamespace(value="post")))
         exec(compile(ast.Module(body=[cls], type_ignores=[]), "operators.py", "exec"), env)

@@ -111,6 +111,10 @@ class UseImmediateParentNameExtension(ExtensionBase):
         content = mesh_object.get('_send2ue_guide_cloth_package')
         source_name = mesh_object.get('_send2ue_hair_tool_source_name')
         if (mesh_object.get('_send2ue_hair_tool_temp') is True
+                and mesh_object.get('_send2ue_hair_tool_wet_variant') is True
+                and isinstance(source_name, str) and source_name):
+            return utilities.get_asset_name(source_name, properties)
+        if (mesh_object.get('_send2ue_hair_tool_temp') is True
                 and mesh_object.get('_send2ue_guide_cloth_role') in {'sim', 'render'}
                 and isinstance(content, str) and len(content) == 64
                 and all(c in '0123456789abcdefABCDEF' for c in content)

@@ -137,6 +137,17 @@ class MorphThresholdTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'remove existing morphs: Blink'):
                 UNREAL.UnrealImportAsset.preserved_morph_threshold({'Blink'},sizes,.015)
 
+    def test_morph_that_stopped_moving_is_released_without_lowering_the_threshold(self):
+        sizes={'Blink':1.0,'Jaw_Open':0.0,'Mouth_Frown_L':1.9e-5}
+        names=set(sizes)
+        self.assertEqual(UNREAL.UnrealImportAsset.still_morphs(names,sizes),{'Jaw_Open','Mouth_Frown_L'})
+        self.assertEqual(UNREAL.UnrealImportAsset.preserved_morph_threshold(names,sizes,.015),.015)
+
+    def test_source_without_any_motion_or_name_still_stops_before_import(self):
+        for sizes in ({'Blink':0.0,'Jaw_Open':0.0},{'Blink':1.0}):
+            with self.assertRaisesRegex(RuntimeError,'remove existing morphs'):
+                UNREAL.UnrealImportAsset.preserved_morph_threshold({'Blink','Jaw_Open'},sizes,.015)
+
 
 class FakeClock:
     def __init__(self):

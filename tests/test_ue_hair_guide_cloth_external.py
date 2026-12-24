@@ -244,7 +244,8 @@ class DataflowTool:
                 props['ClothAsset'] = "/Script/ChaosClothAsset.ChaosClothAsset'" + ref + '.' + ref.rsplit('/', 1)[-1] + "'"
                 props['ImportLod'] = str(props['ImportLod'])
             return json.dumps({'name': node.name, 'guid': node.guid, 'type': node.node_type,
-                'properties': props, 'inputPins': [{'name': 'CollectionLods[' + str(i) + ']'} for i in range(3)]
+                'properties': props, 'inputPins': [{'name': 'CollectionLods[' + str(i) + ']'}
+                                                  for i in range(1 if props.get('CollectionLods') == '(())' else 3)]
                 if 'TerminalNode' in node.node_type else [{'name': 'Collection'}],
                 'outputPins': [{'name': 'Collection'}]})
         if operation == 'ListVariables':
@@ -362,6 +363,7 @@ class ExternalGraphHarness:
         self.tool = DataflowTool(self)
         self.unreal = SimpleNamespace(
             Dataflow=Graph, DataflowEdNode=Node, DataflowAgentToolset=DataflowTool,
+            SystemLibrary=SimpleNamespace(execute_console_command=self.trim_duplicate_lods),
             ObjectIterator=lambda cls: iter([node for obj in self.assets.values() if isinstance(obj, Graph)
                 for node in obj.nodes.values()] if cls is Node else
                 [obj for obj in self.assets.values() if isinstance(obj, cls)]),
@@ -528,6 +530,19 @@ class ExternalGraphHarness:
             'sim_triangles': [[0, 1, 2]], 'kinematic_sim_indices': [0]},
             'weight_maps': [], 'sim_float_attributes': []}
 
+    def trim_duplicate_lods(self, world, command):
+        operation, path = command.split()
+        assert operation == 'Codex.Cloth.TrimDuplicateLODs'
+        assert package_path(path) in self.created
+        graph = self.graph(self.load(path))
+        assert graph not in [self.graph(a) for a in (self.source, self.final) if a is not None]
+        producers = {(e['fromNode'], e['fromPin']) for e in graph.connections
+                     if e['toNode'] == 'ClothAssetTerminal'}
+        assert len(producers) == 1
+        graph.nodes['ClothAssetTerminal'].properties['CollectionLods'] = '(())'
+        graph.connections = [e for e in graph.connections
+                             if e['toPin'] not in ('CollectionLods[1]', 'CollectionLods[2]')]
+
     def evaluate(self, graph, terminal, asset):
         self.evaluations.append(asset)
         imports = [n for n in graph.nodes.values() if n.node_type == 'FChaosClothAssetImportNode']
@@ -582,6 +597,134 @@ class ExternalGraphHarness:
 
 
 class ExternalGraphTests(unittest.TestCase):
+    def test_build_fans_in_to_one_collection_before_binding_without_editing_the_template(self):
+        for external in (True, False):
+            with self.subTest(external=external):
+                h = ExternalGraphHarness(external_source=external)
+                original = h.graph(h.source)
+                original_final = h.graph(h.final).snapshot()
+                calls = []
+                def trim(world, command):
+                    self.assertFalse(h.evaluations)
+                    calls.append(command)
+                    h.trim_duplicate_lods(world, command)
+                h.unreal.SystemLibrary.execute_console_command = trim
+                asset, audit = h.build()
+                self.assertEqual(calls, ['Codex.Cloth.TrimDuplicateLODs ' + asset.get_path_name()])
+                self.assertEqual(len(audit['collections']), 1)
+                self.assertEqual(h.evaluations, [asset])
+                self.assertEqual(h.graph(h.final).snapshot(), original_final)
+                self.assertEqual(len([e for e in original.connections if e['toNode'] == 'ClothAssetTerminal']), 3)
+                saved = h.reload_snapshot('/Game/Fixtures/NewBuild')['graph']
+                self.assertEqual([e for e in saved['connections'] if e['toNode'] == 'ClothAssetTerminal'],
+                                 [dict(fromNode='SimulationKinematicBlend', fromPin='Collection',
+                                       toNode='ClothAssetTerminal', toPin='CollectionLods[0]')])
+                self.assertEqual(saved['nodes']['ClothAssetTerminal']['properties']['CollectionLods'], '(())')
+
+    def test_missing_native_trim_never_saves_a_multi_lod_source(self):
+        h = ExternalGraphHarness()
+        h.unreal.SystemLibrary.execute_console_command = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'LOD'):
+            h.build()
+        self.assertFalse(h.evaluations)
+        self.assertNotIn('/Game/Fixtures/NewBuild', h.assets)
+        self.assertNotIn('/Game/Fixtures/NewBuild', h.saved_cloths)
+
+    def test_generated_source_keeps_distinct_missing_and_untrusted_inputs_untouched(self):
+        for change in ('different_output', 'missing_input', 'wrong_path', 'different_graph'):
+            with self.subTest(change=change):
+                h = ExternalGraphHarness()
+                asset = h.duplicate(h.source.path, '/Game/Fixtures/NewBuild')
+                M._independent_graph(h.unreal, asset)
+                graph = h.graph(asset)
+                path = package_path(asset.path)
+                if change == 'different_output':
+                    graph.connections[-1]['fromPin'] = 'OtherCollection'
+                elif change == 'missing_input':
+                    graph.connections.pop()
+                elif change == 'wrong_path':
+                    path = h.source_path
+                else:
+                    graph = h.graph(h.source)
+                old = h.graph(asset).snapshot()
+                h.unreal.SystemLibrary.execute_console_command = Mock()
+                with self.assertRaises((ValueError, RuntimeError)):
+                    M._single_build_lod(h.unreal, asset, graph, 'ClothAssetTerminal', 'SourceInput', path)
+                h.unreal.SystemLibrary.execute_console_command.assert_not_called()
+                self.assertEqual(h.graph(asset).snapshot(), old)
+
+    def test_duplicate_compiled_source_stops_before_binding(self):
+        h = ExternalGraphHarness()
+        def stale(path):
+            result = json.loads(h.dump(path))
+            result['collections'] *= 3
+            return json.dumps(result)
+        h.unreal.CodexClothToolsLibrary.dump_cloth_collection_colors = stale
+        with self.assertRaisesRegex(RuntimeError, 'LOD'):
+            h.build()
+        self.assertNotIn('/Game/Fixtures/NewBuild', h.saved_cloths)
+
+    def test_parked_lod_delete_branch_is_preserved_but_cannot_feed_the_terminal(self):
+        for feeds_terminal in (False, True):
+            with self.subTest(feeds_terminal=feeds_terminal):
+                h = ExternalGraphHarness(external_source=False, external_final=False)
+                graph = h.graph(h.final)
+                graph.nodes['UnusedLodFaces'] = Node(graph, 'UnusedLodFaces',
+                    'FChaosClothAssetDeleteElementNode', {}, 'c' * 32)
+                graph.connections.append(dict(fromNode='ArtistPaint', fromPin='Collection',
+                    toNode='UnusedLodFaces', toPin='Collection'))
+                if feeds_terminal:
+                    graph.connections.append(dict(fromNode='UnusedLodFaces', fromPin='Collection',
+                        toNode='ClothAssetTerminal', toPin='CollectionLods[3]'))
+                    with self.assertRaisesRegex(ValueError, 'Existing cloth graph has user changes'):
+                        h.publish()
+                else:
+                    edges = copy.deepcopy(graph.connections)
+                    h.publish()
+                    self.assertEqual(graph.connections, edges)
+                    self.assertEqual(graph.nodes['UnusedLodFaces'].guid, 'c' * 32)
+
+    def test_ue59_hidden_weight_array_is_rewritten_and_restored_on_failed_save(self):
+        h = ExternalGraphHarness(external_source=False, external_final=False)
+        graph = h.graph(h.final)
+        paint = graph.nodes['ArtistPaint']
+        paint.properties['VertexWeights'] = '(0.0,1.0,1.0)'
+        original_call = h.tool.call_method
+        original_binding = h.binding_collection
+        writes = []
+
+        def call(operation, args=()):
+            result = original_call(operation, args)
+            if operation == 'GetNodeInfo':
+                info = json.loads(result)
+                info['properties'].pop('VertexWeights', None)
+                return json.dumps(info)
+            return result
+
+        def access(target, name, write, weights):
+            node = target.nodes[name]
+            old = [float(v) for v in node.properties['VertexWeights'].strip('()').split(',')]
+            if write:
+                writes.append(list(weights))
+                node.properties['VertexWeights'] = '(' + ','.join(map(str, weights)) + ')'
+            return old, ''
+
+        def binding(path):
+            collection = original_binding(path)
+            if path == h.new_binding:
+                collection['built_mapping']['kinematic_sim_indices'] = [2]
+            return collection
+
+        h.tool.call_method = call
+        h.binding_collection = binding
+        h.unreal.CodexClothToolsLibrary.access_simulation_weight_map = access
+        h.fail_target_save_once = True
+        with self.assertRaisesRegex(RuntimeError, 'could not be saved'):
+            h.publish()
+        self.assertEqual(writes, [[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+        self.assertEqual(paint.properties['VertexWeights'], '(0.0,1.0,1.0)')
+        self.assertEqual(h.final.metadata[M.CONTENT], 'old-content')
+
     def test_unchanged_paint_does_not_roundtrip_low_precision_native_text(self):
         h = ExternalGraphHarness(external_source=False,external_final=False)
         precise = '(0.123456789,0.625000019,0.875000023)'
@@ -676,6 +819,25 @@ class ExternalGraphTests(unittest.TestCase):
         self.assertNotIn('SourceInput', loaded['graph']['nodes'])
         self.assertEqual(loaded['context'], context)
 
+    def test_initial_high_solver_stops_publication(self):
+        h = ExternalGraphHarness(existing=False)
+        def high_solver(world, command):
+            h.trim_duplicate_lods(world, command)
+            graph = h.graph(h.load(command.split()[1]))
+            graph.nodes['HairSkinCollisionCadence'].properties['MaxNumIterations'] = '8'
+        h.unreal.SystemLibrary.execute_console_command = high_solver
+        with self.assertRaisesRegex(RuntimeError, '1/1/1 solver'):
+            h.publish()
+        self.assertIsNone(h.load(h.target))
+
+    def test_duplicate_outputs_left_after_native_trim_stop_publication(self):
+        h = ExternalGraphHarness(existing=False)
+        h.unreal.SystemLibrary.execute_console_command = lambda world, command: None
+        with self.assertRaisesRegex(RuntimeError, 'one active solver output'):
+            h.publish()
+        self.assertIsNone(h.load(h.target))
+        self.assertNotIn(h.source_path + '_FinalStage', h.assets)
+
     def test_stage_and_first_publication_preserve_external_source_and_are_independent(self):
         h = ExternalGraphHarness(existing=False)
         graph = h.graph(h.source); before = graph.snapshot(); peer = h.peer(h.source)
@@ -692,7 +854,8 @@ class ExternalGraphTests(unittest.TestCase):
             if asset is stage and package_path(asset.path) not in h.saved_cloths:
                 continue
             loaded = h.reload_snapshot(package_path(asset.path))
-            self.assertEqual(set(loaded['graph']['nodes']), {'GeneratorBindings', 'ClothAssetTerminal'})
+            self.assertEqual(set(loaded['graph']['nodes']),
+                             {'GeneratorBindings', 'HairSkinCollisionCadence', 'ClothAssetTerminal'})
             self.assertEqual(loaded['graph']['nodes']['GeneratorBindings']['properties']['ClothAsset'], h.new_binding)
             self.assertEqual(loaded['metadata'][h.binding_key], h.new_binding)
 
@@ -959,6 +1122,30 @@ class BuildDependencyBoundaryTests(unittest.TestCase):
     """
     source = '/Game/Request/CA_BuildSource'
     binding = '/Game/Request/CA_BindingData'
+
+    def test_stale_native_lod_count_blocks_publish_before_saving(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        from test_ue_hair_guide_cloth import fixture, file_record
+
+        built, packet = fixture()
+        for stage in (0, 1):
+            for count in (None, True, 0, 3):
+                with self.subTest(stage=stage, count=count), tempfile.TemporaryDirectory() as root:
+                    api = MagicMock()
+                    api.EditorAssetLibrary.does_asset_exist.return_value = False
+                    repair = api.CodexClothToolsLibrary.repair_cloth_proxy_bindings
+                    repair.side_effect = [json.dumps(dict(success=True, lods=count if stage == i else 1))
+                                          for i in range(2)]
+                    initial = dict(source_request_assets=[self.source], collections=[dict(built_mapping=built)])
+                    with patch.dict('sys.modules', unreal=api), \
+                            patch.object(M, '_build_source', return_value=(object(), initial)), \
+                            patch.object(M, '_publish') as publish, self.assertRaisesRegex(RuntimeError, 'LOD'):
+                        M.build_in_editor(file_record(root, packet), root)
+                    self.assertEqual(repair.call_count, stage + 1)
+                    publish.assert_not_called()
+                    api.EditorAssetLibrary.save_loaded_asset.assert_not_called()
+                    self.assertFalse((Path(root) / 'receipt.json').exists())
 
     def run_failure(self, *, retain=False, committed=False):
         h = ExternalGraphHarness(existing=False, external_source=False)

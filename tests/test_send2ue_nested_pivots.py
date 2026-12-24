@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 
 ADDON = Path(__file__).resolve().parents[1] / 'src' / 'addons' / 'send2ue'
@@ -21,6 +22,7 @@ def load_module(name, path):
 
 PIVOTS = load_module('tested_nested_pivots', ADDON / 'core' / 'nested_pivots.py')
 BEVEL = load_module('tested_bevel_modifier_export', ADDON / 'core' / 'bevel_modifier_export.py')
+FABRIC = load_module('tested_fabric_twosided_export', ADDON / 'core' / 'fabric_twosided_export.py')
 
 
 class Object:
@@ -33,6 +35,9 @@ class Object:
         self.instance_type = 'NONE'
         self.instance_collection = None
         self.active_shape_key = None
+        self.library = None
+        self.material_slots = []
+        self.custom_properties = {}
         self.modifiers = []
         self.selected = False
         if parent:
@@ -40,6 +45,9 @@ class Object:
 
     def select_set(self, value):
         self.selected = value
+
+    def get(self, key, default=None):
+        return self.custom_properties.get(key, default)
 
 
 class TestNestedPivotBoundary(unittest.TestCase):
@@ -301,9 +309,15 @@ class TestNestedPivotBoundary(unittest.TestCase):
                     disable_particles=lambda *_args: {}, restore_particles=lambda *_args: None,
                     get_mesh_unreal_type=lambda *_args: 'StaticMesh',
                 )
+                # Resolve export_mesh's relative import against the actual selection filter.
+                core = types.ModuleType('nested_pivot_test_core')
+                core.__path__ = [str(ADDON / 'core')]
                 namespace = {
+                    '__name__': core.__name__ + '.export', '__package__': core.__name__,
                     'bpy': bpy, 'utilities': utilities, 'nested_pivots': PIVOTS,
                     'bevel_modifier_export': BEVEL,
+                    'fabric_twosided_export': FABRIC,
+                    'hair_tool_export': types.SimpleNamespace(TEMP_PROPERTY='_send2ue_hair_tool_temp'),
                     'extension': types.SimpleNamespace(run_extension_tasks=run_extension_tasks),
                     'ExtensionTasks': types.SimpleNamespace(
                         PRE_MESH_EXPORT=types.SimpleNamespace(value='pre'),
@@ -316,8 +330,9 @@ class TestNestedPivotBoundary(unittest.TestCase):
                     'compensate_negative_scale_winding': lambda **_kwargs: nullcontext(),
                     'export_file': lambda *_args: exported.extend(context.selected_objects),
                 }
-                exec(code, namespace)
-                namespace['export_mesh']('unit', representative, None)
+                with patch.dict(sys.modules, {'bpy': bpy, core.__name__: core}):
+                    exec(code, namespace)
+                    namespace['export_mesh']('unit', representative, None)
                 self.assertEqual(exported, expected_meshes)
 
 

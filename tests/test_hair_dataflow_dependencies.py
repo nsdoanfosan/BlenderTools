@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from test_ue_hair_guide_cloth_external import ExternalGraphHarness, Node, M
 from test_ue_hair_guide_cloth import fixture
+from test_hair_collection_proof import C, add_attribute, collection
 
 
 def edge(a, output, b, input_pin):
@@ -283,7 +284,8 @@ class NativeGPublicationTests(unittest.TestCase):
         graph = h.graph(final)
         self.assertEqual(source_graph.snapshot(), before)
         self.assertEqual(set(graph.nodes), {'ClothAssetTerminal', 'GeneratorBindings', 'GuideOwnG',
-            'ArtistMaxDistance', 'ArtistSelection', 'ReadSelection', 'SimulationKinematicBlend'})
+            'ArtistMaxDistance', 'ArtistSelection', 'ReadSelection', 'SimulationKinematicBlend',
+            'HairSkinCollisionCadence'})
         self.assertEqual(graph.nodes['GuideOwnG'].node_type, 'FCodexClothVertexColorWeightMapNode')
         self.assertEqual(graph.nodes['ArtistMaxDistance'].properties,
                          source_graph.nodes['ArtistMaxDistance'].properties)
@@ -293,9 +295,10 @@ class NativeGPublicationTests(unittest.TestCase):
         self.assertIn(edge('GuideOwnG', 'WeightMapName', 'ArtistMaxDistance', 'MaxDistance.WeightMap'), graph.connections)
         self.assertIn(edge('ArtistMaxDistance', 'KinematicVertices3D', 'SimulationKinematicBlend',
                            'KinematicVertices3D.StringValue'), graph.connections)
-        for i in range(3):
-            self.assertIn(edge('SimulationKinematicBlend', 'Collection', 'ClothAssetTerminal', f'CollectionLods[{i}]'),
-                          graph.connections)
+        self.assertIn(edge('SimulationKinematicBlend', 'Collection', 'HairSkinCollisionCadence', 'Collection'),
+                      graph.connections)
+        self.assertEqual([e for e in graph.connections if e['toNode'] == 'ClothAssetTerminal'],
+                         [edge('HairSkinCollisionCadence', 'Collection', 'ClothAssetTerminal', 'CollectionLods[0]')])
 
     def test_reimport_accepts_g_in_binding_without_rewriting_legacy_final_graph(self):
         for external in (False, True):
@@ -304,8 +307,11 @@ class NativeGPublicationTests(unittest.TestCase):
                 source = self.source(h)
                 before = h.graph(h.final).snapshot()
                 context = M._graph_context(h.final)
-                with patch.object(M, '_weight_routes_module', side_effect=AssertionError(
-                        'Binding-only graphs must not be implicitly migrated')):
+                # Binding paths use the shared parser, but no route planning is allowed.
+                routes = M._weight_routes_module()
+                with patch.object(M, '_weight_routes_module', return_value=routes), \
+                        patch.object(routes, 'plan_weight_routes', side_effect=AssertionError(
+                            'Binding-only graphs must not be implicitly migrated')):
                     M._publish(h.unreal, source, h.new_binding, h.target, h.owner,
                                'new-content', sim_mesh_path=self.sim)
                 after = h.graph(h.final).snapshot()
@@ -418,6 +424,17 @@ class NativeGPublicationTests(unittest.TestCase):
 
     def test_initial_stage_keeps_a_native_derived_map_without_reapplying_its_baked_physics(self):
         h = ExternalGraphHarness(existing=False)
+        binding_collection = h.binding_collection
+
+        def native_binding(path):
+            row = binding_collection(path)
+            proof = collection()
+            add_attribute(proof, 'RenderVertices', 'RenderDeformerSkinningBlend')
+            row[C.KEY] = proof[C.KEY]
+            row['built_mapping']['render_deformer_skinning_blend'] = [0., .5, 1.]
+            return row
+
+        h.binding_collection = native_binding
         graph = authored_template(h)
         add(graph, 'SourceDynamicMask', 'FChaosClothAssetSelectionToWeightMapNode',
             {'SelectionName': 'KinematicVertices3D', 'WeightMapName': 'SourceDynamic',
