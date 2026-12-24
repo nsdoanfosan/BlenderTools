@@ -2743,14 +2743,6 @@ def _update_existing(unreal, source_asset, binding_path, target, owner, content,
                     _write_simulation_weight_map(unreal, fg, fc, fn[name], fi[name], values)
                 fc("UpdateNode", fn[imports[0]], json.dumps({"ClothAsset": old_binding, "ImportLod": 0}))
             unreal.DataflowBlueprintLibrary.evaluate_terminal_node_by_name(fg, terminals[0], final)
-            if direct:
-                restored = _cloth_audit(unreal, target)
-                fields = ('geometry_sha256', 'weight_maps_sha256')
-                if (len(restored) != len(audit_before) or any(
-                        [old[k] for k in fields] != [new[k] for k in fields] or
-                        _property_values(old) != _property_values(new)
-                        for old, new in zip(audit_before, restored))):
-                    raise RuntimeError('Previous cloth result was not restored exactly')
             unreal.EditorAssetLibrary.set_metadata_tag(final, CONTENT, old_content)
             unreal.EditorAssetLibrary.set_metadata_tag(final, binding_key, old_binding)
             if old_guide_identities:
@@ -2762,6 +2754,15 @@ def _update_existing(unreal, source_asset, binding_path, target, owner, content,
                     unreal.EditorAssetLibrary.set_metadata_tag(final, SOURCE_MAXIMUM, old_source_maximum)
                 else:
                     unreal.EditorAssetLibrary.remove_metadata_tag(final, SOURCE_MAXIMUM)
+            # The tags above already name the previous binding again if this check fails.
+            if direct:
+                restored = _cloth_audit(unreal, target)
+                fields = ('geometry_sha256', 'weight_maps_sha256')
+                if (len(restored) != len(audit_before) or any(
+                        [old[k] for k in fields] != [new[k] for k in fields] or
+                        _property_values(old) != _property_values(new)
+                        for old, new in zip(audit_before, restored))):
+                    raise RuntimeError('Previous cloth result was not restored exactly')
             # An external original was never edited. Persist only the
             # restored Cloth reference/collection, not the shared graph.
             if not unreal.EditorAssetLibrary.save_loaded_asset(final):

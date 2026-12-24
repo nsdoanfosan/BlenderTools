@@ -79,6 +79,25 @@ class DirectPublicationTests(unittest.TestCase):
             h.publish()
         self.assertEqual(h.saved[h.target], before)
 
+    def test_unproven_restoration_still_names_the_previous_binding(self):
+        h = DirectHarness(); target = h.assets[h.target]; saved = copy.deepcopy(h.saved[h.target])
+        tags = copy.deepcopy(target.metadata)
+        h.fail_next_target_save = True
+        audit, seen = h.unreal.CodexGarmentWindAuditLibrary.audit_asset, []
+
+        def altered(asset):
+            seen.append(asset.path)
+            result = json.loads(audit(asset))
+            if asset.path == h.target and seen.count(h.target) == 3:  # before, after, restored
+                result['models'][0]['lods'][0]['geometry_sha256'] = 'other'
+            return json.dumps(result)
+
+        h.unreal.CodexGarmentWindAuditLibrary.audit_asset = altered
+        with self.assertRaisesRegex(M._RetainDependenciesError, 'not restored exactly'):
+            h.publish()
+        self.assertEqual(target.metadata, tags)
+        self.assertEqual(h.saved[h.target], saved)
+
     def test_rebuilt_map_is_compared_with_its_calculated_values(self):
         lod = json.loads(DirectHarness().audit(SimpleNamespace(path='a', binding='b')))['models'][0]['lods'][0]
         after = copy.deepcopy(lod)
