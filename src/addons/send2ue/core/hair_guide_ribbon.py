@@ -9,7 +9,6 @@ from collections import Counter, defaultdict
 import hashlib
 import math
 import re
-import struct
 
 
 VERSION = 'send2ue.guide_ribbon.v1'
@@ -30,22 +29,25 @@ def _counts(mesh):
 
 def geometry_signature(mesh):
     """Hash the exact positions and face order; added identity fields are ignored."""
-    digest = hashlib.sha256()
-    for vertex in mesh.vertices:
-        digest.update(struct.pack('<3d', *vertex.co))
-    for face in mesh.polygons:
-        digest.update(struct.pack('<I', len(face.vertices)))
-        digest.update(struct.pack('<' + 'I' * len(face.vertices), *face.vertices))
+    import numpy as np
+    from . import hair_arrays
+    digest = hashlib.sha256(hair_arrays.read(mesh.vertices, 'co', 3).astype('<f8').tobytes())
+    starts, totals = hair_arrays.face_layout(mesh)
+    # Corners in face order, with each face's size in front of its corners.
+    faces = np.insert(hair_arrays.corner_vertices(mesh), starts, totals)
+    digest.update(faces.astype('<u4').tobytes())
     return digest.hexdigest()
 
 
 def _point_attribute(mesh, name, data_type):
+    import numpy as np
+    from .hair_arrays import read as _read
     attr = mesh.attributes.get(name)
     if attr is None or attr.domain != 'POINT' or attr.data_type != data_type or len(attr.data) != len(mesh.vertices):
         raise ValueError('Missing or unsupported ribbon identity attribute: ' + name)
     if data_type == 'FLOAT_VECTOR':
-        return [tuple(float(v) for v in item.vector) for item in attr.data]
-    values = [item.value for item in attr.data]
+        return [tuple(row) for row in _read(attr.data, 'vector', 3).tolist()]
+    values = _read(attr.data, 'value', dtype=np.int32 if data_type == 'INT' else np.float32).tolist()
     if data_type == 'FLOAT':
         if any(not math.isfinite(value) or value < 0 for value in values):
             raise ValueError('Invalid ribbon sample parameter: ' + name)
@@ -56,15 +58,8 @@ def _point_attribute(mesh, name, data_type):
 
 
 def _components(mesh):
-    parent = list(range(len(mesh.vertices)))
-    def root(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-    for edge in mesh.edges:
-        parent[root(edge.vertices[0])] = root(edge.vertices[1])
-    return [root(i) for i in range(len(parent))]
+    from . import hair_arrays
+    return hair_arrays.mesh_roots(mesh).tolist()
 
 
 def _validate_connected(mesh, owners):

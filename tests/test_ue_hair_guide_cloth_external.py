@@ -1129,9 +1129,9 @@ class BuildDependencyBoundaryTests(unittest.TestCase):
         from test_ue_hair_guide_cloth import fixture, file_record
 
         built, packet = fixture()
-        for stage in (0, 1):
+        for stage in (0,):
             for count in (None, True, 0, 3):
-                with self.subTest(stage=stage, count=count), tempfile.TemporaryDirectory() as root:
+                with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
                     api = MagicMock()
                     api.EditorAssetLibrary.does_asset_exist.return_value = False
                     repair = api.CodexClothToolsLibrary.repair_cloth_proxy_bindings

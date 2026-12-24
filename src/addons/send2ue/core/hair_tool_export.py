@@ -7,8 +7,9 @@ import sys
 from contextlib import contextmanager
 
 import bpy
+import numpy as np
 from mathutils import Euler, Matrix
-from . import armature_modifier_fix, hair_mesh_ao, utilities
+from . import armature_modifier_fix, hair_arrays, hair_mesh_ao, utilities
 from ..constants import BlenderTypes, ToolInfo
 
 
@@ -46,6 +47,20 @@ AO_MODIFIER_SETTING_IDS = {
     'first_bounce_factor': 'Input_14',
     'second_bounce_factor': 'Input_15',
     'use_custom_normals': 'Socket_0',
+}
+
+
+# How each attribute type is read in bulk: property, width, buffer type.
+_ATTR_LAYOUT = {
+    'FLOAT':        ('value',  1, np.float32),
+    'INT':          ('value',  1, np.int32),
+    'BOOLEAN':      ('value',  1, np.bool_),
+    'INT8':         ('value',  1, np.int8),
+    'FLOAT2':       ('vector', 2, np.float32),
+    'FLOAT_VECTOR': ('vector', 3, np.float32),
+    'FLOAT4':       ('vector', 4, np.float32),
+    'FLOAT_COLOR':  ('color',  4, np.float32),
+    'BYTE_COLOR':   ('color',  4, np.float32),
 }
 
 
@@ -127,13 +142,12 @@ def _warn(message):
 
 def _set_neutral_ao(mesh):
     """Install a neutral AO fallback without stopping an automated export."""
-    existing = mesh.attributes.get('AO')
-    if existing:
-        mesh.attributes.remove(existing)
-    attribute = mesh.attributes.new(name='AO', type='FLOAT', domain='CORNER')
-    for item in attribute.data:
-        item.value = 1.0
-    return attribute
+    old = mesh.attributes.get('AO')
+    if old is not None:
+        mesh.attributes.remove(old)
+    attr = mesh.attributes.new(name='AO', type='FLOAT', domain='CORNER')
+    attr.data.foreach_set('value', np.ones(len(mesh.loops), dtype=np.float32))
+    return attr
 
 
 def is_hair_tool_object(scene_object):
@@ -261,286 +275,254 @@ def _get_head_bone_name(armature_object):
 
 
 def _loop_to_polygon_indices(mesh):
-    loop_to_polygon = [0] * len(mesh.loops)
-    for polygon in mesh.polygons:
-        for loop_index in polygon.loop_indices:
-            loop_to_polygon[loop_index] = polygon.index
-    return loop_to_polygon
+    n, f = len(mesh.loops), len(mesh.polygons)
+    if not f:
+        return np.zeros(n, dtype=np.int32)
+    starts = np.empty(f + 1, dtype=np.int32)
+    # PROP_UNSIGNED: use the matching buffer format without changing storage.
+    mesh.polygons.foreach_get('loop_start', starts[:-1].view(np.uint32))
+    starts[-1] = n
+    return np.repeat(np.arange(f, dtype=np.int32), np.diff(starts))
 
 
 def _attribute_component(
-    mesh,
-    attribute,
-    loop_index,
-    component_index=0,
-    loop_to_polygon=None,
-    default=0.0,
+    mesh, attribute, loop_index, component_index=0, loop_to_polygon=None, default=0.0,
 ):
+    """Legacy scalar callers: never truth-test a NumPy face map."""
     if not attribute:
         return default
-
     loop = mesh.loops[loop_index]
     if attribute.domain == 'POINT':
-        data_index = loop.vertex_index
+        i = loop.vertex_index
     elif attribute.domain == 'CORNER':
-        data_index = loop_index
+        i = loop_index
     elif attribute.domain == 'FACE':
-        data_index = loop_to_polygon[loop_index] if loop_to_polygon else 0
+        i = (int(loop_to_polygon[loop_index])
+             if loop_to_polygon is not None and len(loop_to_polygon) else 0)
     else:
         return default
-
-    item = attribute.data[data_index]
+    item = attribute.data[i]
     if hasattr(item, 'value'):
         return float(item.value)
-    if hasattr(item, 'color'):
-        color = item.color
-        if component_index < len(color):
-            return float(color[component_index])
-        return default
-    if hasattr(item, 'vector'):
-        vector = item.vector
-        if component_index < len(vector):
-            return float(vector[component_index])
-        return default
+    for prop in ('color', 'vector'):
+        v = getattr(item, prop, None)
+        if v is not None:
+            return float(v[component_index]) if component_index < len(v) else default
     return default
 
 
+def _read_native(attr):
+    prop, width, dtype = _ATTR_LAYOUT[attr.data_type]
+    data = attr.data
+    a = np.empty((len(data), width), dtype=dtype)
+    data.foreach_get(prop, a.ravel())
+    return a
+
+
+def _corner_values(mesh, attribute, component_index=0, *, default=0.0, maps=None):
+    """float64 (n,), or (n, width) for None. Missing has width 1."""
+    n = len(mesh.loops)
+    kind = attribute.data_type if attribute is not None else None
+    layout = _ATTR_LAYOUT.get(kind)
+    width = layout[1] if layout else 1
+    all_cols = component_index is None
+    shape = (n, width) if all_cols else (n,)
+    if (not n or attribute is None or attribute.domain not in ('POINT', 'FACE', 'CORNER')
+            or (not all_cols and not 0 <= component_index < width)):
+        return np.full(shape, default, dtype=np.float64)
+
+    if maps is None:
+        maps = {}
+    domain = attribute.domain
+    if domain == 'FACE' and domain not in maps:
+        maps[domain] = _loop_to_polygon_indices(mesh)
+    if domain == 'POINT' and domain not in maps:
+        indices = np.empty(n, dtype=np.int32)
+        mesh.loops.foreach_get('vertex_index', indices.view(np.uint32))
+        maps[domain] = indices
+
+    if layout is None:
+        # Preserve e.g. float(item.value) errors on non-numeric RNA values.
+        return np.fromiter(
+            (_attribute_component(mesh, attribute, i, 0, maps.get('FACE'), default)
+             for i in range(n)), dtype=np.float64, count=n,
+        ).reshape(shape)
+
+    a = _read_native(attribute)
+    if not all_cols:
+        a = a[:, component_index]
+    if domain != 'CORNER':
+        a = a[maps[domain]]
+    with np.errstate(invalid='ignore'):
+        return a.astype(np.float64)
+
+
+def _invalid_mask(a):
+    return ~np.isfinite(a) | (a < -1.0e-5) | (a > 1.00001)
+
+
 def _ao_statistics(mesh):
-    attribute = mesh.attributes.get('AO')
-    if attribute is None or not mesh.loops:
+    attr = mesh.attributes.get('AO')
+    n = len(mesh.loops)
+    if attr is None or not n:
         return None
-    loop_to_polygon = _loop_to_polygon_indices(mesh)
-    values = [
-        _attribute_component(
-            mesh,
-            attribute,
-            loop_index,
-            loop_to_polygon=loop_to_polygon,
-            default=1.0,
-        )
-        for loop_index in range(len(mesh.loops))
-    ]
-    if any(
-        not math.isfinite(value) or value < -1.0e-5 or value > 1.00001
-        for value in values
-    ):
+    a = _corner_values(mesh, attr, default=1.0)
+    if _invalid_mask(a).any():
         return None
-    ordered = sorted(values)
-
-    def percentile(amount):
-        return ordered[min(len(ordered) - 1, round((len(ordered) - 1) * amount))]
-
-    return {
-        'minimum': ordered[0],
-        'p05': percentile(0.05),
-        'median': percentile(0.5),
-        'mean': sum(values) / len(values),
-        'p95': percentile(0.95),
-        'maximum': ordered[-1],
-    }
+    # Native Python floats, original order, no list of boxed floats.
+    mean = sum(memoryview(a)) / n
+    last = n - 1
+    k = [0, round(last * 0.05), round(last * 0.5), round(last * 0.95), last]
+    if np.any((a == 0.0) & np.signbit(a)):
+        a.sort(kind='stable')  # Python sorted keeps the order of -0 and +0.
+    else:
+        a.partition(k)
+    lo, p05, median, p95, hi = a[k].tolist()
+    return {'minimum': lo, 'p05': p05, 'median': median, 'mean': mean,
+            'p95': p95, 'maximum': hi}
 
 
-def _pack_rfaos(mesh, *, has_whole_mesh_ao=False):
-    """Pack PDO, cloth weight and whole-mesh AO into the export color layer."""
-    if mesh.attributes.get(SYSTEM_COLOR_PRESENT_ATTRIBUTE) is None:
-        _stamp_system_color_presence(mesh)
-    random_attribute = mesh.attributes.get('Random')
-    factor_attribute = mesh.attributes.get('Factor')
-    system_color_attribute = mesh.attributes.get('SystemColor')
-    ao_attribute = mesh.attributes.get('AO')
-    whole_ao_attribute = mesh.attributes.get(hair_mesh_ao.ATTRIBUTE) if has_whole_mesh_ao else None
-    growth_ao_attribute = mesh.attributes.get(GROWTH_AO_ATTRIBUTE) if has_whole_mesh_ao else None
-    depth_attribute = mesh.attributes.get('Depth')
-    chaos_weight_attribute = mesh.attributes.get(CHAOS_WEIGHT_ATTRIBUTE)
-    pixel_depth_offset_attribute = mesh.attributes.get(
-        HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE
-    )
-    if pixel_depth_offset_attribute is None:
-        pixel_depth_offset_attribute = mesh.attributes.get(
-            LEGACY_CHAOS_DEPTH_MASK_ATTRIBUTE
-        )
-        if pixel_depth_offset_attribute is not None:
+def _rfaos_buffers(mesh, has_whole_mesh_ao):
+    n = len(mesh.loops)
+    get = mesh.attributes.get
+    maps = {}
+
+    def read(attr, default=0.0, component=0):
+        return _corner_values(mesh, attr, component, default=default, maps=maps)
+
+    factor = get('Factor')
+    system = get('SystemColor')
+    chaos = get(CHAOS_WEIGHT_ATTRIBUTE)
+    whole = get(hair_mesh_ao.ATTRIBUTE) if has_whole_mesh_ao else None
+    growth = get(GROWTH_AO_ATTRIBUTE) if has_whole_mesh_ao else None
+    pdo = get(HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE)
+    if pdo is None:
+        pdo = get(LEGACY_CHAOS_DEPTH_MASK_ATTRIBUTE)
+        if pdo is not None:
             _warn(
                 f'Hair Tool mesh "{mesh.name}" uses legacy '
                 f'"{LEGACY_CHAOS_DEPTH_MASK_ATTRIBUTE}". Rename it to '
                 f'"{HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE}"; this export remains '
                 'compatible.'
             )
-    loop_to_polygon = _loop_to_polygon_indices(mesh)
 
-    if factor_attribute is None:
+    packed = np.empty((n, 7), dtype=np.float64, order='F')
+    f = packed[:, 1]
+    if factor is None:
         _warn(
             f'Hair Tool mesh "{mesh.name}" has no "Factor" attribute. '
             'Using a neutral 0.5 fallback; Root/Tip ranges will not vary.'
         )
-        factor_values = [0.5] * len(mesh.loops)
+        f.fill(0.5)
     else:
-        factor_values = [
-            _attribute_component(
-                mesh,
-                factor_attribute,
-                loop_index,
-                loop_to_polygon=loop_to_polygon,
-            )
-            for loop_index in range(len(mesh.loops))
-        ]
-    if system_color_attribute is None:
+        f[:] = read(factor)
+    if system is None:
         _warn(
             f'Hair Tool mesh "{mesh.name}" has no "SystemColor" attribute. '
             'Encoding absence separately from valid black RGB.'
         )
-    if chaos_weight_attribute is None:
+    if chaos is None:
         _warn(
             f'Hair Tool mesh "{mesh.name}" has no "{CHAOS_WEIGHT_ATTRIBUTE}" '
             'export mask. Unreal vertex color G will use the safe fixed fallback 0.'
         )
-    if pixel_depth_offset_attribute is None:
+    if pdo is None:
         _warn(
             f'Hair Tool mesh "{mesh.name}" has no '
             f'"{HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE}" export mask. Unreal vertex '
             'color R will use the neutral fallback 1, leaving the material PDO '
             'calculation unchanged.'
         )
-    if factor_values and max(factor_values) - min(factor_values) <= RFAOS_MINIMUM_RANGE:
+    # Python min/max keep an initial NaN but ignore later NaNs.
+    if (n and not np.isnan(f[0])
+            and float(np.nanmax(f)) - float(np.nanmin(f)) <= RFAOS_MINIMUM_RANGE):
         _warn(
             f'Hair Tool mesh "{mesh.name}" has a constant "Factor" attribute. '
             'Root/Tip ranges will not vary for this export.'
         )
 
-    existing_rfaos = mesh.attributes.get(RFAOS_NAME)
-    if existing_rfaos:
-        mesh.attributes.remove(existing_rfaos)
+    invalid = set()
 
-    rfaos = mesh.color_attributes.new(
-        name=RFAOS_NAME,
-        type='BYTE_COLOR',
-        domain='CORNER',
-    )
-    packed_values = []
-    vertex_color_values = []
-    invalid_channels = set()
-    whole_ao_covered = True
-    channel_names = (
-        'Random',
-        'Factor',
-        'AO',
-        'Depth',
-        'SystemColor R',
-        'SystemColor G',
-        'SystemColor B',
-    )
-    for loop_index in range(len(mesh.loops)):
-        packed = [
-            _attribute_component(
-                mesh, random_attribute, loop_index,
-                loop_to_polygon=loop_to_polygon,
-            ),
-            factor_values[loop_index],
-            _attribute_component(
-                mesh, ao_attribute, loop_index,
-                loop_to_polygon=loop_to_polygon,
-                default=1.0,
-            ),
-            _attribute_component(
-                mesh, depth_attribute, loop_index,
-                loop_to_polygon=loop_to_polygon,
-            ),
-            _attribute_component(
-                mesh, system_color_attribute, loop_index,
-                component_index=0,
-                loop_to_polygon=loop_to_polygon,
-            ),
-            _attribute_component(
-                mesh, system_color_attribute, loop_index,
-                component_index=1,
-                loop_to_polygon=loop_to_polygon,
-            ),
-            _attribute_component(
-                mesh, system_color_attribute, loop_index,
-                component_index=2,
-                loop_to_polygon=loop_to_polygon,
-            ),
-        ]
-        fallback_values = (0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0)
-        for channel_index, (channel_name, value) in enumerate(zip(channel_names, packed)):
-            if not math.isfinite(value) or value < -1.0e-5 or value > 1.00001:
-                invalid_channels.add(channel_name)
-                packed[channel_index] = fallback_values[channel_index]
-        packed = tuple(min(max(value, 0.0), 1.0) for value in packed)
-        packed_values.append(packed)
+    def clean(a, name, fallback):
+        bad = _invalid_mask(a)
+        if bad.any():
+            invalid.add(name)
+            a[bad] = fallback
+        # Strict comparisons preserve -0.0, including SystemColor R in UV1.
+        a[a < 0.0] = 0.0
+        a[a > 1.0] = 1.0
+        return a
 
-        encoded_growth_ao = (
-            growth_ao_attribute.data[loop_index].value if growth_ao_attribute is not None else 0.0
-        )
-        whole_ao_covered &= bool(encoded_growth_ao or whole_ao_attribute is not None)
-        whole_ao = encoded_growth_ao - 1.0 if encoded_growth_ao else _attribute_component(
-            mesh, whole_ao_attribute, loop_index,
-            loop_to_polygon=loop_to_polygon, default=1.0,
-        )
-        vertex_channels = [
-            _attribute_component(
-                mesh,
-                pixel_depth_offset_attribute,
-                loop_index,
-                loop_to_polygon=loop_to_polygon,
-                default=1.0,
-            ),
-            _attribute_component(
-                mesh,
-                chaos_weight_attribute,
-                loop_index,
-                loop_to_polygon=loop_to_polygon,
-                default=0.0,
-            ),
-            whole_ao,
-            1.0,
-        ]
-        vertex_channel_names = (
-            HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE,
-            CHAOS_WEIGHT_ATTRIBUTE,
-            hair_mesh_ao.ATTRIBUTE,
-            'Reserved Alpha',
-        )
-        vertex_fallbacks = (1.0, 0.0, 1.0, 1.0)
-        for channel_index, (channel_name, value) in enumerate(
-            zip(vertex_channel_names, vertex_channels)
-        ):
-            if not math.isfinite(value) or value < -1.0e-5 or value > 1.00001:
-                invalid_channels.add(channel_name)
-                vertex_channels[channel_index] = vertex_fallbacks[channel_index]
-        vertex_color_values.append(
-            tuple(min(max(value, 0.0), 1.0) for value in vertex_channels)
-        )
+    packed[:, 0] = read(get('Random'))
+    packed[:, 2] = read(get('AO'), 1.0)
+    packed[:, 3] = read(get('Depth'))
+    rgb = read(system, component=None)
+    if rgb.shape[1] == 1:
+        # Original item.value ignores component_index, even for SystemColor.
+        packed[:, 4:7] = rgb
+    else:
+        packed[:, 6] = 0.0
+        count = min(3, rgb.shape[1])
+        packed[:, 4:4 + count] = rgb[:, :count]
+    del rgb
+    names = ('Random', 'Factor', 'AO', 'Depth', 'SystemColor R',
+             'SystemColor G', 'SystemColor B')
+    for col, name, fallback in zip(packed.T, names, (0., .5, 1., 0., 0., 0., 0.)):
+        clean(col, name, fallback)
 
-    if invalid_channels:
+    rgba = np.empty((n, 4), dtype=np.float32)
+    rgba[:, 0] = clean(read(pdo, 1.0), HAIR_PIXEL_DEPTH_OFFSET_ATTRIBUTE, 1.0)
+    rgba[:, 1] = clean(read(chaos), CHAOS_WEIGHT_ATTRIBUTE, 0.0)
+    rgba[:, 3] = 1.0
+
+    # Growth is indexed directly by loop, NOT gathered through its domain.
+    if growth is None:
+        blue = read(whole, 1.0)
+        covered = whole is not None or n == 0
+    else:
+        if growth.data_type in ('FLOAT', 'INT', 'INT8', 'BOOLEAN') and len(growth.data) >= n:
+            encoded = _read_native(growth)[:n, 0].astype(np.float64)
+        else:
+            # Keep RNA's AttributeError / IndexError on malformed input.
+            encoded = np.fromiter(
+                (growth.data[i].value for i in range(n)), dtype=np.float64, count=n,
+            )
+        use_growth = encoded != 0.0
+        all_growth = bool(use_growth.all())
+        covered = whole is not None or all_growth
+        blue = encoded - 1.0
+        if not all_growth:
+            np.copyto(blue, read(whole, 1.0), where=~use_growth)
+    rgba[:, 2] = clean(blue, hair_mesh_ao.ATTRIBUTE, 1.0)
+    tagged = ((whole is not None or growth is not None)
+              and covered and hair_mesh_ao.ATTRIBUTE not in invalid)
+    return packed, rgba, invalid, tagged
+
+
+def _pack_rfaos(mesh, *, has_whole_mesh_ao=False):
+    """Pack PDO, cloth weight and whole-mesh AO into the export color layer."""
+    _stamp_system_color_presence(mesh)
+    packed, rgba, invalid, tagged = _rfaos_buffers(mesh, has_whole_mesh_ao)
+    old = mesh.attributes.get(RFAOS_NAME)
+    if old is not None:
+        mesh.attributes.remove(old)
+    colors = mesh.color_attributes
+    out = colors.new(name=RFAOS_NAME, type='BYTE_COLOR', domain='CORNER')
+    if invalid:
         _warn(
             f'Hair Tool mesh "{mesh.name}" had invalid values in '
-            f'{", ".join(sorted(invalid_channels))}; safe fallbacks were used.'
+            f'{", ".join(sorted(invalid))}; safe fallbacks were used.'
         )
-
-    for color_item, vertex_channels in zip(rfaos.data, vertex_color_values):
-        # BYTE_COLOR exposes ``color`` in scene-linear space, while FBX writes
-        # the underlying sRGB byte values. RFAOS contains data masks, not
-        # display colors, so write the sRGB-facing property to keep the numeric
-        # RGBA values unchanged when Unreal imports the FBX vertex colors.
-        if hasattr(color_item, 'color_srgb'):
-            color_item.color_srgb = vertex_channels
-        else:
-            color_item.color = vertex_channels
-
-    for color_attribute in list(mesh.color_attributes):
-        if color_attribute.name != RFAOS_NAME:
-            mesh.color_attributes.remove(color_attribute)
-
-    mesh.color_attributes.active_color = mesh.color_attributes[RFAOS_NAME]
-    mesh.color_attributes.render_color_index = mesh.color_attributes.find(RFAOS_NAME)
-
-    has_whole_mesh_ao = (
-        (whole_ao_attribute is not None or growth_ao_attribute is not None)
-        and whole_ao_covered
-        and hair_mesh_ao.ATTRIBUTE not in invalid_channels
-    )
-    _pack_rfaos_nanite_uvs(mesh, packed_values, has_whole_mesh_ao)
+    if len(rgba):
+        data = out.data
+        prop = 'color_srgb' if hasattr(data[0], 'color_srgb') else 'color'
+        data.foreach_set(prop, rgba.ravel())
+    del rgba
+    for name in [c.name for c in colors if c.name != RFAOS_NAME]:
+        colors.remove(colors[name])
+    colors.active_color = colors[RFAOS_NAME]
+    colors.render_color_index = colors.find(RFAOS_NAME)
+    _pack_rfaos_nanite_uvs(mesh, packed, tagged)
 
 
 def _ensure_payload_uv(mesh, name, index):
@@ -580,14 +562,12 @@ def _pack_unorm8_pair(first, second):
 def _stamp_system_color_presence(mesh):
     """Preserve attribute existence on export-only geometry before joining."""
     if mesh.attributes.get(SYSTEM_COLOR_PRESENT_ATTRIBUTE) is not None:
-        # Keep a per-component stamp made by Profile before its geometry join.
-        # SystemColor alpha is deliberately irrelevant to color availability.
         return
-    presence = mesh.attributes.new(
+    value = float(mesh.attributes.get('SystemColor') is not None)
+    stamp = mesh.attributes.new(
         name=SYSTEM_COLOR_PRESENT_ATTRIBUTE, type='FLOAT', domain='CORNER',
     )
-    value = float(mesh.attributes.get('SystemColor') is not None)
-    presence.data.foreach_set('value', [value] * len(mesh.loops))
+    stamp.data.foreach_set('value', np.full(len(mesh.loops), value, dtype=np.float32))
 
 
 def _pack_rfaos_nanite_uvs(mesh, packed_values, has_whole_mesh_ao):
@@ -601,86 +581,54 @@ def _pack_rfaos_nanite_uvs(mesh, packed_values, has_whole_mesh_ao):
     The FBX skeletal importer applies ``V = 1 - V``, so Unreal receives the
     original G, Factor, and B values in the V components.
     """
-    system_rg_layer = _ensure_payload_uv(
-        mesh,
-        SYSTEM_COLOR_UV_RG,
-        SYSTEM_COLOR_UV_INDEX,
+    n = len(mesh.loops)
+    p = np.asarray(packed_values, dtype=np.float64).reshape(n, 7)
+    presence = _corner_values(
+        mesh, mesh.attributes.get(SYSTEM_COLOR_PRESENT_ATTRIBUTE),
+        default=float(mesh.attributes.get('SystemColor') is not None),
     )
-    rg_layer = _ensure_payload_uv(
-        mesh,
-        RFAOS_NANITE_UV_RG,
-        RFAOS_NANITE_UV_START_INDEX,
-    )
-    ba_layer = _ensure_payload_uv(
-        mesh,
-        RFAOS_NANITE_UV_BA,
-        RFAOS_NANITE_UV_START_INDEX + 1,
-    )
+    present = presence > 0.5
+    del presence
+    # Keep only strings across UV removals, renames and allocations.
+    system = _ensure_payload_uv(mesh, SYSTEM_COLOR_UV_RG, SYSTEM_COLOR_UV_INDEX).name
+    rg = _ensure_payload_uv(mesh, RFAOS_NANITE_UV_RG, RFAOS_NANITE_UV_START_INDEX).name
+    ba = _ensure_payload_uv(mesh, RFAOS_NANITE_UV_BA, RFAOS_NANITE_UV_START_INDEX + 1).name
 
-    presence = mesh.attributes.get(SYSTEM_COLOR_PRESENT_ATTRIBUTE)
-    has_system_color = mesh.attributes.get('SystemColor') is not None
-    loop_to_polygon = _loop_to_polygon_indices(mesh)
-    ao_tag = WHOLE_MESH_AO_UV_TAG if has_whole_mesh_ao else RFAOS_NANITE_UV_TAG
-    for index, packed in enumerate(packed_values):
-        random_value, factor, ao, depth, system_r, system_g, system_b = packed
-        present = _attribute_component(
-            mesh, presence, index, loop_to_polygon=loop_to_polygon,
-            default=float(has_system_color),
-        ) > 0.5
-        system_rg_layer.data[index].uv = (
-            system_r,
-            1.0 - system_g,
-        )
-        rg_layer.data[index].uv = (
-            RFAOS_NANITE_UV_TAG + _pack_unorm8_pair(random_value, depth),
-            1.0 - factor,
-        )
-        ba_layer.data[index].uv = (
-            ao_tag + ao,
-            1.0 - system_b if present else 2.0,
-        )
+    random, factor, ao, depth, r, g, b = p.T
+    uv = np.empty((n, 2), dtype=np.float32)
+    uv[:, 0] = r
+    uv[:, 1] = 1.0 - g
+    mesh.uv_layers[system].uv.foreach_set('vector', uv.ravel())
+
+    hi = np.rint(np.clip(random, 0.0, 1.0) * 255.0)
+    lo = np.rint(np.clip(depth, 0.0, 1.0) * 255.0)
+    uv[:, 0] = RFAOS_NANITE_UV_TAG + (hi * 256.0 + lo) / 65535.0
+    uv[:, 1] = 1.0 - factor
+    mesh.uv_layers[rg].uv.foreach_set('vector', uv.ravel())
+
+    tag = WHOLE_MESH_AO_UV_TAG if has_whole_mesh_ao else RFAOS_NANITE_UV_TAG
+    uv[:, 0] = tag + ao
+    uv[:, 1] = np.where(present, 1.0 - b, 2.0)
+    mesh.uv_layers[ba].uv.foreach_set('vector', uv.ravel())
 
 
 def _remove_empty_material_slots(scene_object):
     mesh = scene_object.data
     materials = [slot.material for slot in scene_object.material_slots]
-    if not materials or all(material is not None for material in materials):
+    valid = [m for m in materials if m is not None]
+    if not valid or len(valid) == len(materials):
         return
-
-    valid_materials = []
-    old_to_new_index = {}
-    fallback_index = None
-    for old_index, material in enumerate(materials):
-        if material is None:
-            continue
-        if fallback_index is None:
-            fallback_index = old_index
-        old_to_new_index[old_index] = len(valid_materials)
-        valid_materials.append(material)
-
-    if fallback_index is None:
-        return
-
-    fallback_new_index = old_to_new_index[fallback_index]
-    for old_index, material in enumerate(materials):
-        if material is None:
-            old_to_new_index[old_index] = fallback_new_index
-
-    remapped_indices = [
-        old_to_new_index.get(
-            polygon.material_index,
-            fallback_new_index,
-        )
-        for polygon in mesh.polygons
-    ]
-
+    lut = np.zeros(len(materials), dtype=np.int32)
+    keep = np.array([m is not None for m in materials], dtype=np.bool_)
+    lut[keep] = np.arange(len(valid), dtype=np.int32)
+    indices = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('material_index', indices.view(np.uint32))
+    indices[(indices < 0) | (indices >= len(lut))] = 0
+    remapped = lut[indices]  # lut[0] is always 0, even if slot 0 was empty.
     mesh.materials.clear()
-    for material in valid_materials:
+    for material in valid:
         mesh.materials.append(material)
-    # Clearing the material collection resets every polygon to slot zero.
-    # Restore the remap only after the compacted slot list is in place.
-    for polygon, material_index in zip(mesh.polygons, remapped_indices):
-        polygon.material_index = material_index
+    mesh.polygons.foreach_set('material_index', remapped.view(np.uint32))
 
 
 def _apply_ao_modifier_settings(modifier, ao_settings):
@@ -714,26 +662,18 @@ def _preserve_per_system_ao(scene_object, state):
 
 
 def _write_uv_layer(mesh, source_attribute_name, target_uv_name):
-    source_attribute = mesh.attributes.get(source_attribute_name)
-    if (
-        not source_attribute
-        or source_attribute.domain != 'CORNER'
-        or source_attribute.data_type not in {'FLOAT_VECTOR', 'FLOAT2'}
-    ):
+    source = mesh.attributes.get(source_attribute_name)
+    if (source is None or source.domain != 'CORNER'
+            or source.data_type not in ('FLOAT_VECTOR', 'FLOAT2')):
         return False
-
-    existing_target = mesh.attributes.get(target_uv_name)
-    if existing_target and existing_target != source_attribute:
-        mesh.attributes.remove(existing_target)
-
-    uv_layer = mesh.uv_layers.get(target_uv_name)
-    if not uv_layer:
-        uv_layer = mesh.uv_layers.new(name=target_uv_name)
-
-    for loop_index, uv_item in enumerate(uv_layer.data):
-        source_item = source_attribute.data[loop_index]
-        source_vector = source_item.vector
-        uv_item.uv = (source_vector[0], source_vector[1])
+    uv = np.ascontiguousarray(_read_native(source)[:, :2])
+    old = mesh.attributes.get(target_uv_name)
+    if old is not None and old != source:
+        mesh.attributes.remove(old)
+    layer = mesh.uv_layers.get(target_uv_name)
+    if layer is None:
+        layer = mesh.uv_layers.new(name=target_uv_name)
+    layer.uv.foreach_set('vector', uv.ravel())
     return True
 
 
@@ -811,7 +751,6 @@ def get_rfaos_payload_contract(mesh_object=None):
                 if mirror_receipt:
                     contract['whole_mesh_ao_growth_mirrors'] = json.loads(mirror_receipt)
     if mesh_object is not None and mesh_object.data.shape_keys:
-        import numpy as np
         keys = mesh_object.data.shape_keys.key_blocks
         count = len(mesh_object.data.vertices) * 3
         matrix = np.array(mesh_object.matrix_world.to_3x3(), dtype=np.float64)
@@ -1212,6 +1151,11 @@ def _growth_surfaces(source, depsgraph):
     raise RuntimeError(f'Could not resolve one Hair Tool growth surface for "{source.name}".')
 
 
+def _encoded_corners(attribute):
+    values = hair_arrays.read(attribute.data, 'value')
+    return int(((values >= 1) & (values <= 2)).sum())
+
+
 def _bake_short_fur_ao(root, source_parts):
     """Bake disposable short-fur parts separately before their export join."""
     parts_by_surfaces = {}
@@ -1254,11 +1198,13 @@ def _bake_short_fur_ao(root, source_parts):
             growth = mesh.attributes.new(GROWTH_AO_ATTRIBUTE, 'FLOAT', 'CORNER')
             # Zero is the default for parts without this attribute after
             # joining. Encode AO in [1, 2] to distinguish even a dark value.
-            for polygon in mesh.polygons:
-                if polygon.material_index in short_indices:
-                    for loop in polygon.loop_indices:
-                        growth.data[loop].value = 1.0 + values.data[mesh.loops[loop].vertex_index].value
-                        short_fur_corners += 1
+            materials = hair_arrays.read(mesh.polygons, 'material_index', dtype=np.int32)
+            short = np.isin(materials, list(short_indices))[_loop_to_polygon_indices(mesh)]
+            encoded = np.zeros(len(mesh.loops), dtype=np.float32)
+            encoded[short] = 1.0 + hair_arrays.read(values.data, 'value').astype(np.float64)[
+                hair_arrays.corner_vertices(mesh)[short]]
+            growth.data.foreach_set('value', encoded)
+            short_fur_corners += int(short.sum())
             mesh.attributes.remove(values)
     return growth_surfaces, growth_mirrors, short_fur_corners
 
@@ -1518,7 +1464,7 @@ def _prepare_groups(groups, source_objects, export_collection, state, guide_clot
             ao = temporary_object.data.attributes.get(GROWTH_AO_ATTRIBUTE)
             if (ao is None or ao.domain != 'CORNER' or ao.data_type != 'FLOAT'
                     or len(ao.data) != len(temporary_object.data.loops)
-                    or sum(1 <= item.value <= 2 for item in ao.data) != short_fur_corners):
+                    or _encoded_corners(ao) != short_fur_corners):
                 raise RuntimeError(f'Whole-mesh AO was lost while joining "{asset_name}".')
             if short_fur_corners == len(ao.data):
                 growth_baked_objects.add(temporary_object)

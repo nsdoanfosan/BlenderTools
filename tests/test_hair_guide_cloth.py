@@ -1,4 +1,5 @@
 """Source ownership and optional-cloth policy, independent of Blender rendering."""
+from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
@@ -30,6 +31,7 @@ class GuidePolicyTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location('producer_fixture.hair_guide_cloth', SOURCE)
             self.api = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.api)
+        self.api._capture_scene = lambda source: nullcontext(Mock())
 
     def source_input(self, source):
         return (SimpleNamespace(name='Setup', node_group=SimpleNamespace(name='Hair_System_Setup')),
@@ -101,7 +103,7 @@ class GuidePolicyTests(unittest.TestCase):
         objects = [SimpleNamespace(data=SimpleNamespace(vertices=[None] * count)) for count in (3, 6)]
         hair = SimpleNamespace(_evaluated_mesh_objects=Mock(return_value=objects))
         factors = Mock()
-        package = SimpleNamespace(hair_tool_export=hair, hair_guide_factors=factors)
+        package = SimpleNamespace(hair_tool_export=hair, hair_guide_factors=factors, hair_arrays=None)
         stamps = []
         self.api._int_attribute = lambda mesh, name, values: stamps.append((mesh, name, values))
         self.api.own_weights = Mock(side_effect=AssertionError('Render G is never simulation G'))
@@ -151,7 +153,7 @@ class GuidePolicyTests(unittest.TestCase):
                 self.api._stamp_group = Mock(return_value=SimpleNamespace(users=1))
                 self.api._copy_mesh = Mock(return_value=gm)
                 render_only = self.api._capture_render_only = Mock(return_value='ordinary render')
-                producer = SimpleNamespace(hair_tool_export=Mock(), hair_guide_factors=Mock())
+                producer = SimpleNamespace(hair_tool_export=Mock(), hair_guide_factors=Mock(), hair_arrays=None)
                 with patch.dict(sys.modules, {'producer_fixture': producer}):
                     self.assertEqual(self.api.capture_source(source, {}), 'ordinary render')
                 self.api._copy_mesh.assert_called_once_with(guide.copy.return_value)

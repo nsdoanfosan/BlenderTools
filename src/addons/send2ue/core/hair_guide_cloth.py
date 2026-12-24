@@ -211,16 +211,10 @@ def find_guide(render):
 
 
 def components(mesh):
-    parents = list(range(len(mesh.vertices)))
-    def root(index):
-        while parents[index] != index:
-            parents[index] = parents[parents[index]]
-            index = parents[index]
-        return index
-    for edge in mesh.edges:
-        parents[root(edge.vertices[1])] = root(edge.vertices[0])
-    seen = {}
-    return [seen.setdefault(root(i), len(seen)) for i in range(len(parents))]
+    """Connected parts, numbered in the order their first vertex appears."""
+    import numpy as np
+    from . import hair_arrays
+    return np.unique(hair_arrays.mesh_roots(mesh), return_inverse=True)[1].ravel().tolist()
 
 
 def _copy_mesh(obj):
@@ -291,8 +285,7 @@ def _int_attribute(mesh, name, values):
     if attribute:
         mesh.attributes.remove(attribute)
     attribute = mesh.attributes.new(name, 'INT', 'POINT')
-    for datum, value in zip(attribute.data, values):
-        datum.value = value
+    attribute.data.foreach_set('value', values)
 
 
 def own_weights(mesh):
@@ -337,6 +330,9 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
                 _neutralize_response_render(obj.data)
         return result
     copies, group, meshes, factor_groups = [], None, [], []
+    from collections import Counter
+    import numpy as np
+    from . import hair_arrays
     from . import hair_guide_factors as factors
     ribbon_plan = None
     try:
@@ -456,15 +452,15 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
             stamped = gm.attributes.get(STAMP_ATTRIBUTE)
             if stamped is None:
                 raise ValueError('Evaluated guide ownership stamp is missing.')
-            face_ids = [item.value for item in stamped.data]
-            guide_islands = [None] * len(gm.vertices)
-            for face, owner in zip(gm.polygons, face_ids):
-                for vertex in face.vertices:
-                    if guide_islands[vertex] not in (None, owner):
-                        raise ValueError('Guide point crosses source islands.')
-                    guide_islands[vertex] = owner
-            if any(g is None for g in guide_islands):
+            corners = hair_arrays.corner_vertices(gm)
+            owners = hair_arrays.read(stamped.data, 'value', dtype=np.int32)[hair_arrays.corner_faces(gm)]
+            guide_islands = np.zeros(len(gm.vertices), dtype=np.int32)
+            guide_islands[corners] = owners
+            if not np.array_equal(guide_islands[corners], owners):
+                raise ValueError('Guide point crosses source islands.')
+            if len(np.unique(corners)) != len(guide_islands):
                 raise ValueError('Guide has loose points without a surface owner.')
+            guide_islands = guide_islands.tolist()
             if guide == source:
                 if ribbon.geometry_signature(rm) != ribbon.geometry_signature(gm):
                     raise ValueError('Self guide render surface differs from its exact source')
@@ -476,7 +472,7 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
                 provenance = 'hair_tool_grid_src_island_index'
             if attr is None or attr.domain != 'POINT' or attr.data_type != 'INT':
                 raise ValueError('This generator does not preserve an exact source guide island attribute.')
-            render_islands = [v.value for v in attr.data]
+            render_islands = hair_arrays.read(attr.data, 'value', dtype=np.int32).tolist()
             if ribbon_plan.prepared:
                 # Verify two independently captured identities: the original
                 # mesh-island FACE stamp and the generating CURVE stamp. Native
@@ -495,19 +491,19 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
                 native_attr = rm.attributes.get('src_island_index')
                 native_pairs = {}
                 if native_attr is not None and native_attr.domain == 'POINT' and native_attr.data_type == 'INT':
-                    for datum, owner in zip(native_attr.data, render_islands):
-                        native_pairs.setdefault(str(datum.value), set()).add(owner)
+                    natives = hair_arrays.read(native_attr.data, 'value', dtype=np.int32)
+                    pairs, first = np.unique(np.stack((natives, render_islands), axis=1), axis=0, return_index=True)
+                    for native, owner in pairs[np.argsort(first)].tolist():
+                        native_pairs.setdefault(str(native), set()).add(owner)
                 search['render_ownership'] = {'basis': ('exact_self_profile_surface_identity' if guide == source
                     else 'independent_source_face_and_curve_stamps'),
                     'verified_vertices': len(render_islands), 'spline_mismatches': 0,
                     'generator_native_index_to_source_islands': {key: sorted(values) for key, values in native_pairs.items()}}
         if not set(render_islands).issubset(set(guide_islands)):
             raise ValueError('Generated strands refer to an absent guide island.')
-        strand_owners = {}
         strands = components(rm)
-        for strand, owner in zip(strands, render_islands):
-            strand_owners.setdefault(strand, set()).add(owner)
-        if any(len(owners) != 1 for owners in strand_owners.values()):
+        strand_owners = np.unique(np.stack((strands, render_islands), axis=1), axis=0)
+        if len(np.unique(strand_owners[:, 0])) != len(strand_owners):
             raise ValueError('A connected strand has multiple generating guide IDs.')
         original_gm = gm
         gm, guide_islands, simulation_receipt = ribbon_plan.convert(gm, guide_islands, _copy_mesh, own_weights)
@@ -547,13 +543,15 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
         _int_attribute(rm, GUID_ATTRIBUTE, render_gids)
         longitudinal = rm.attributes.get('UVHelperGN')
         if longitudinal and longitudinal.domain == 'CORNER' and longitudinal.data_type == 'FLOAT_VECTOR':
-            parameters = [[] for _ in rm.vertices]
-            for loop, datum in zip(rm.loops, longitudinal.data):
-                parameters[loop.vertex_index].append(float(datum.vector[1]))
-            _int_attribute(rm, 'send2ue_strand_root', [int(bool(v) and max(abs(t) for t in v) <= 1e-6) for v in parameters])
+            corners = hair_arrays.corner_vertices(rm)
+            away = np.abs(hair_arrays.read(longitudinal.data, 'vector', 3)[:, 1].astype(np.float64)) > 1e-6
+            roots = np.zeros(len(rm.vertices), dtype=np.int32)
+            roots[corners] = 1
+            roots[corners[away]] = 0
+            _int_attribute(rm, 'send2ue_strand_root', roots)
         gm.calc_loop_triangles()
-        packet = {'vertices': [list(v.co) for v in gm.vertices],
-                  'triangles': [list(t.vertices) for t in gm.loop_triangles],
+        packet = {'vertices': hair_arrays.read(gm.vertices, 'co', 3).tolist(),
+                  'triangles': hair_arrays.read(gm.loop_triangles, 'vertices', 3, np.int32).tolist(),
                   'guide_ids': gids, 'curve_factors': sim_factors, 'weights': weights, 'parts': [], 'source': search,
                   'simulation_enabled': True,
                   'authored_weights': [float(d.color[1] if hasattr(d, 'color') else d.value)
@@ -563,13 +561,17 @@ def capture_source(source, export_state, include_system_ao=False, ao_settings=No
             # The source filter is simulation-only. Remove its propagated mask
             # on this disposable render copy so ordinary packing keeps R=1.
             _neutralize_response_render(rm)
+        vertices_by_guide = {}
+        for index, gid in enumerate(gids):
+            vertices_by_guide.setdefault(gid, []).append(index)
+        render_counts = Counter(render_gids)
         for local, gid in ids.items():
-            vertices = [i for i, g in enumerate(gids) if g == gid]
+            vertices = vertices_by_guide.get(gid, [])
             packet['parts'].append({'gid': gid, 'source_guide': guide.name,
                 'source_identity': identity,
                 'source_render': source.name, 'source_vertex_indices': vertices,
                 'local_sim_vertex_indices': vertices, 'provenance': provenance,
-                'render_vertices': render_gids.count(gid),
+                'render_vertices': render_counts[gid],
                 'simulation_mesh': dict(simulation_receipt), **weight_receipt})
         obj = bpy.data.objects.new(source.name + '__GuideRender', rm)
         bpy.context.scene.collection.objects.link(obj)
@@ -643,6 +645,8 @@ def finish_asset(render, captures, asset_name, armature, export_collection, expo
 
 def _finish_asset(render, captures, asset_name, armature, export_collection, export_state, source_unit=None):
     """Build one unparented simulation export beside a normal prepared render."""
+    import numpy as np
+    from . import hair_arrays
     from . import hair_tool_export as hair
     from . import hair_guide_factors as factors
     positions, triangles, gids, weights, authored_weights, parts = [], [], [], [], [], []
@@ -677,13 +681,13 @@ def _finish_asset(render, captures, asset_name, armature, export_collection, exp
         return
     # Triangulate disposable exports so the packet describes actual FBX topology.
     _triangulate(render.data)
-    render_gids = [v.value for v in render.data.attributes[GUID_ATTRIBUTE].data]
+    render_gids = hair_arrays.read(render.data.attributes[GUID_ATTRIBUTE].data, 'value', dtype=np.int32)
     render_factor_attr = render.data.attributes.get(factors.RENDER_ATTRIBUTE)
     if not render_factor_attr or len(render_factor_attr.data) != len(render_gids):
         raise ValueError('Final export lost the source guide-parameter attribute')
-    render_factors = [v.value for v in render_factor_attr.data]
-    render_only = [i for i, gid in enumerate(render_gids) if gid == RENDER_ONLY_GUID]
-    if set(render_gids) - {RENDER_ONLY_GUID} - set(gids):
+    render_factors = hair_arrays.read(render_factor_attr.data, 'value')
+    render_only = np.flatnonzero(render_gids == RENDER_ONLY_GUID).tolist()
+    if set(np.unique(render_gids).tolist()) - {RENDER_ONLY_GUID} - set(gids):
         diagnostic(asset_name, 'Final export processing changed source guide ownership.')
         return
     # Fully filtered sources are ordinary empty output. They have no vertices
@@ -727,20 +731,22 @@ def _finish_asset(render, captures, asset_name, armature, export_collection, exp
             mesh.materials.append(render.data.materials[0])
         targets.insert(0, ('sim', obj))
     rgba = render.data.color_attributes.get('RFAOS')
+    roots = render.data.attributes.get('send2ue_strand_root')
     packet = {'version': 2, 'recipe': 'send2ue.generator_owned_cloth.v2', 'remesh': False,
         'simulation_enabled': simulation_enabled,
         'meshes': {'sim': {'vertices': positions, 'triangles': triangles, 'guide_ids': gids, 'weights': quantized,
                            'authored_weights': authored_weights, 'curve_factors': sim_factors},
-                   'render': {'vertices': [list(render.matrix_world @ v.co) for v in render.data.vertices],
-                              'triangles': [list(p.vertices) for p in render.data.polygons],
+                   'render': {'vertices': hair_arrays.transformed(render.data, render.matrix_world),
+                              'triangles': hair_arrays.corner_vertices(render.data).reshape(-1, 3),
                               'guide_ids': render_gids, 'curve_factors': render_factors,
                               'render_only_vertex_indices': render_only,
-                              'root_indices': [i for i, d in enumerate(render.data.attributes['send2ue_strand_root'].data) if d.value]
-                                  if render.data.attributes.get('send2ue_strand_root') else [],
+                              'root_indices': np.flatnonzero(hair_arrays.read(roots.data, 'value', dtype=np.int32)).tolist()
+                                  if roots else [],
                               'root_basis': 'UVHelperGN.y longitudinal zero; never material Factor or render G',
-                              'rgba_srgb': [list(d.color_srgb) for d in rgba.data] if rgba else [],
-                              'loop_vertices': [loop.vertex_index for loop in render.data.loops],
-                              'uv_layers': {uv.name: [list(d.uv) for d in uv.data] for uv in render.data.uv_layers}}},
+                              'rgba_srgb': hair_arrays.read(rgba.data, 'color_srgb', 4) if rgba else [],
+                              'loop_vertices': hair_arrays.corner_vertices(render.data),
+                              'uv_layers': {uv.name: hair_arrays.read(uv.uv, 'vector', 2)
+                                            for uv in render.data.uv_layers}}},
         'parts': parts, 'sources': [c['source'] for c in captures],
         'render_only_sources': render_only_sources,
         'armature': {'name': armature.name, 'bones': [b.name for b in armature.data.bones],
@@ -780,8 +786,11 @@ def _finish_asset(render, captures, asset_name, armature, export_collection, exp
             raise ValueError('New-source map initialization must be keyed by export unit')
         if asset_name in initializations:
             packet['new_source_weight_map_defaults'] = initializations[asset_name]
-    packet['content_id'] = hashlib.sha256(json.dumps(packet, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-    package = {'packet': packet, 'exports': {}, 'imported': set(), 'asset_name': asset_name}
+    # Every large array is written as text once and used in both layouts.
+    words = {}
+    packet['content_id'] = hashlib.sha256(
+        hair_arrays.json_text(packet, sort_keys=True, words=words).encode()).hexdigest()
+    package = {'packet': packet, 'manifest_text': hair_arrays.json_text(packet, words=words), 'exports': {}, 'imported': set(), 'asset_name': asset_name}
     state()['packages'][packet['content_id']] = package
     for role, target in targets:
         target[ROLE_PROPERTY] = role
@@ -807,7 +816,12 @@ def record_export(asset_data):
     if set(package['exports']) != expected_roles:
         return
     filename = path.parent / (package['asset_name'] + '.hair_guide_cloth.json')
-    filename.write_text(json.dumps(package['packet'], separators=(',', ':'), allow_nan=False), encoding='utf8')
+    # The text is large and written once; a repeated export encodes it again.
+    text = package.pop('manifest_text', None)
+    if text is None:
+        from . import hair_arrays
+        text = hair_arrays.json_text(package['packet'])
+    filename.write_text(text, encoding='utf8')
     package['manifest_path'], package['manifest_sha256'] = str(filename), sha256(filename)
     # The final exported member is also the final import queue member. Embed a
     # complete portable record there so deferred ingest does not need Blender's

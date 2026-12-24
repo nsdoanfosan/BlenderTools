@@ -1193,6 +1193,60 @@ def _single_build_lod(unreal, asset, graph, terminal, producer, path):
             raise RuntimeError('Generated cloth build must have only LOD0')
 
 
+_MODEL_FIELDS = ('SolverType', 'DistributionType', 'ConstraintType')
+# Settings written only by the stretch and bending nodes, in any of their models.
+_STRETCH_OR_BENDING = re.compile(r'(XPBD)?(Aniso)?(Edge|Area|Faces)?(Spring|Bending|Buckling|FlatnessRatio|RestAngle)')
+
+
+# Removing the template's model changes how the hair moves. Tabi was reviewed
+# first; Shibuki, dry and wet, follows later. Delete this line then.
+_UNREVIEWED_MOTION = re.compile(r'sibuki', re.I)
+
+
+def _constraint_model(info):
+    """(stretch or bending, chosen solver model) of a config node, else None."""
+    match = re.fullmatch(r'FChaosClothAssetSimulation(Stretch|Bending)ConfigNode(?:_v\d+)?', info['type'])
+    if not match:
+        return None
+    values = info.get('properties') or {}
+    return match.group(1), tuple(str(values.get(key)).rsplit('::', 1)[-1] for key in _MODEL_FIELDS)
+
+
+def _target_constraint_models(unreal, target):
+    """Stretch and bending models which every LOD of an existing cloth authors.
+
+    A native import appends every property of the binding. Each stretch or
+    bending model uses its own property names, so a different model from the
+    template survives beside the cloth's own node, and an anisotropic hinge
+    even wins over faces springs inside the solver.
+    """
+    if not unreal.EditorAssetLibrary.does_asset_exist(target):
+        return {}
+    if _UNREVIEWED_MOTION.search(target):
+        print('[Send2UE] Template stretch and bending still mix into ' + target + ' (its motion is not reviewed yet)')
+        return {}
+    graph, _, structure, _, infos = _graph(unreal, unreal.load_asset(target))
+    native = _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(graph.get_path_name()))
+    active = {row['name'] for row in native['nodes'] if row.get('active') is True}
+    incoming = {(e['toNode'], e['toPin']): e['fromNode'] for e in structure['connections']
+                if e['fromPin'] == 'Collection'}
+    terminal = next(n for n, info in infos.items() if 'TerminalNode' in info['type'])
+    lods = []
+    for (node, pin), current in incoming.items():
+        if node != terminal or not pin.startswith('CollectionLods['):
+            continue
+        found, seen = {}, set()
+        while current and current not in seen:
+            seen.add(current)
+            model = _constraint_model(infos[current]) if current in active else None
+            if model:
+                found.setdefault(model[0], set()).add(model[1])
+            current = incoming.get((current, 'Collection'))
+        lods.append(found)
+    return {kind: set().union(*(lod[kind] for lod in lods))
+            for kind in ('Stretch', 'Bending') if lods and all(kind in lod for lod in lods)}
+
+
 def _build_source_impl(unreal, record, path, created, packet=None):
     response_path = path
     has_response = packet is not None and validate_response_mask(packet) is not None
@@ -1224,6 +1278,13 @@ def _build_source_impl(unreal, record, path, created, packet=None):
     chain.reverse()
     config = [n for n in chain if (_is_simulation_config_node(infos[n]["type"])
               or infos[n]['type'] in _SELECTION_NODES or infos[n]['type'] == _NATIVE_RESPONSE_ATTRIBUTE)]
+    authored = _target_constraint_models(unreal, _target(record))
+    foreign = set()
+    for name in config:
+        kind, model = _constraint_model(infos[name]) or (None, None)
+        if kind in authored and model not in authored[kind]:
+            foreign.add(name)
+    config = [n for n in config if n not in foreign]
     maxima = [n for n in config if "MaxDistanceConfig" in infos[n]["type"]]
     if len(maxima) != 1:
         raise ValueError("Physics template requires one MaxDistance config on LOD0")
@@ -1305,7 +1366,9 @@ def _build_source_impl(unreal, record, path, created, packet=None):
     if packet is not None:
         # Also catches a native G evaluation that reported an error and left
         # its input map untouched. No source build is saved on that failure.
-        normalize_ownership(audit['collections'][0]['built_mapping'], packet)
+        verified_ownership = normalize_ownership(audit['collections'][0]['built_mapping'], packet)
+        if not has_response:
+            audit['verified_ownership'] = verified_ownership
     _save_cloth(unreal, asset, "Could not save the cloth build source", graph=graph)
     if has_response:
         asset, audit = _response_from_frozen_source(unreal, asset, response_path, created, record, packet, audit)
@@ -2179,11 +2242,12 @@ def _restore_native_routes(unreal, asset, plan):
 
 
 def _publish(unreal, source_asset, binding_path, target, owner, content, packet=None, ownership=None,
-             sim_mesh_path=None, manifest_path=None):
+             sim_mesh_path=None, manifest_path=None, source_audit=None):
     created = []
     try:
         result, disposable = _publish_impl(unreal, source_asset, binding_path, target, owner, content,
-                                           packet, ownership, created, sim_mesh_path, manifest_path)
+                                           packet, ownership, created, sim_mesh_path, manifest_path,
+                                           source_audit)
     except Exception as error:
         if isinstance(error, _RetainDependenciesError):
             raise
@@ -2240,8 +2304,108 @@ def _check_initial_guide(unreal, stage, terminal, trim):
         raise RuntimeError('First guide did not retain the 1/1/1 solver settings')
 
 
+def _cloth_audit(unreal, path):
+    # Reads finished collections as per-array digests: no evaluation, no arrays
+    # through JSON. The digests compare two results; they never skip any work.
+    asset = unreal.load_asset(path)
+    audit = _native(unreal.CodexGarmentWindAuditLibrary.audit_asset(asset))
+    if (audit.get('success') is not True or len(audit.get('models', [])) != 1
+            or not audit['models'][0].get('lods')):
+        raise RuntimeError('Cloth result could not be audited: ' + path + '; ' + str(audit.get('error')))
+    return audit['models'][0]['lods']
+
+
+_TETHER_ARRAYS = {'tether_kinematic_index', 'tether_reference_length'}
+
+
+def _property_values(lod):
+    # `flags` also holds the facade's own update marks, so compare the meaning.
+    keys = ('low_storage_hex', 'high_storage_hex', 'string_value', 'enabled', 'animatable', 'intrinsic')
+    return {name: tuple(row[key] for key in keys) for name, row in lod['properties'].items()}
+
+
+def _float_map_digest(weights):
+    return hashlib.sha256(struct.pack('<i' + 'f' * len(weights), len(weights), *weights)).hexdigest()
+
+
+def _template_only_settings(before, old_binding, binding):
+    """Stretch or bending settings that only the former template import supplied."""
+    current, old, new = (_property_values(row) for row in (before, old_binding[0], binding[0]))
+    return {name for name, value in current.items()
+            if old.get(name) == value and name not in new and _STRETCH_OR_BENDING.match(name)}
+
+
+def _verify_direct_publication(before, after, binding, map_weights, *, has_tethers, old_binding=None):
+    """The re-exported mesh and G arrived; every physics setting stayed.
+
+    `map_weights` is {map name: rebuilt weights}. Tether arrays are recalculated
+    by the asset's own tether node; no other mesh array may leave the binding.
+    """
+    if len(binding) != 1 or len(after) != len(before):
+        raise RuntimeError('Published cloth differs from its verified collection: LOD count')
+    problems = []
+    actual, source = after[0], binding[0]
+    if set(actual['geometry_arrays']) != set(source['geometry_arrays']):
+        problems.append('mesh array inventory')
+    for name, row in source['geometry_arrays'].items():
+        other = actual['geometry_arrays'].get(name, {})
+        if name in _TETHER_ARRAYS and has_tethers:
+            row, other = {'count': row['count']}, {'count': other.get('count')}
+        if other != row:
+            problems.append(name)
+    for name, row in source['weight_maps'].items():
+        if name not in map_weights and actual['weight_maps'].get(name) != row:
+            problems.append('map ' + name)
+    for name, weights in map_weights.items():
+        row = actual['weight_maps'].get(name, {})
+        if row.get('count') != len(weights) or row.get('sha256') != _float_map_digest(weights):
+            problems.append('map ' + name)
+    if any(row['non_finite_count'] for row in actual['weight_maps'].values()):
+        problems.append('non-finite map values')
+    if set(actual['weight_maps']) - set(source['weight_maps']) - set(before[0]['weight_maps']) - set(map_weights):
+        problems.append('unexpected map')
+    if actual.get('built_simulation_valid') is not True:
+        problems.append('built simulation')
+    for index, (old, new) in enumerate(zip(before, after)):
+        old, new = _property_values(old), _property_values(new)
+        dropped = (_template_only_settings(before[index], old_binding, binding) - set(new)
+                   if old_binding else set())
+        changed = sorted(name for name in (set(old) | set(new)) - dropped if old.get(name) != new.get(name))
+        problems += ['LOD%d setting %s' % (index, name) for name in changed]
+        had, has = before[index]['weight_maps'], after[index]['weight_maps']
+        used = {row.get('string_value') for row in after[index]['properties'].values() if isinstance(row, dict)}
+        problems += ['LOD%d lost map %s' % (index, name) for name in sorted((set(had) - set(has)) & used)]
+    if problems:
+        raise RuntimeError('Published cloth differs from its verified collection: ' + ', '.join(problems))
+
+
+def _verify_same_graph(before, after, import_name, changed_maps):
+    # Only the owned import path and rebuilt paint may differ.
+    allowed = {import_name} | set(changed_maps)
+    rows = lambda items: {row['name']: row for row in items if row['name'] not in allowed}
+    if (before['connections'] != after['connections'] or before['variables'] != after['variables']
+            or [n['name'] for n in before['nodes']] != [n['name'] for n in after['nodes']]
+            or rows(before['nodes']) != rows(after['nodes'])
+            or rows(before['native_nodes']) != rows(after['native_nodes'])
+            or {k: v for k, v in before['infos'].items() if k not in allowed} !=
+               {k: v for k, v in after['infos'].items() if k not in allowed}):
+        raise RuntimeError('Published cloth differs from its verified collection: artist graph changed')
+
+
 def _publish_impl(unreal, source_asset, binding_path, target, owner, content, packet, ownership, created,
-                  sim_mesh_path=None, manifest_path=None):
+                  sim_mesh_path=None, manifest_path=None, source_audit=None):
+    if (source_audit is not None and unreal.EditorAssetLibrary.does_asset_exist(target)
+            and not any(info['type'] == 'FCodexClothVertexColorWeightMapNode'
+                        for info in _graph(unreal, unreal.load_asset(target))[4].values())):
+        # This cloth inherits mesh and G through its owned import, and its own
+        # nodes hold the physics. Swap that import; no disposable cloth needed.
+        guide_identities = ''
+        if packet is not None:
+            guide_identities = _encode_guide_identities(
+                source_audit['collections'][0]['built_mapping'], packet, ownership)
+        return _update_existing(unreal, source_asset, binding_path, target, owner, content, packet, ownership,
+                                created, sim_mesh_path, manifest_path, source_audit, source_audit,
+                                guide_identities, [], None, direct=True)
     # Verify a fresh import/native-G graph before touching a published asset.
     stage_path = source_asset.get_path_name().split(".", 1)[0] + "_FinalStage"
     if unreal.EditorAssetLibrary.does_asset_exist(stage_path):
@@ -2338,247 +2502,275 @@ def _publish_impl(unreal, source_asset, binding_path, target, owner, content, pa
             unreal.EditorAssetLibrary.set_metadata_tag(final, GUIDE_IDENTITIES, guide_identities)
         _save_cloth(unreal, final, "Validated cloth could not be published")
     else:
-        final = unreal.load_asset(target)
-        if unreal.EditorAssetLibrary.get_metadata_tag(final, OWNER) != owner:
-            raise ValueError("Cloth output belongs to another asset: " + target)
-        old_content = unreal.EditorAssetLibrary.get_metadata_tag(final, CONTENT)
-        old_binding = unreal.EditorAssetLibrary.get_metadata_tag(final, binding_key)
-        old_guide_identities = unreal.EditorAssetLibrary.get_metadata_tag(final, GUIDE_IDENTITIES)
-        old_source_maximum = unreal.EditorAssetLibrary.get_metadata_tag(final, SOURCE_MAXIMUM)
-        initialization = packet.get('new_source_weight_map_defaults') if packet else None
-        if initialization is not None and _asset_disk_sha(unreal, target) != initialization.get('reference_asset_sha256'):
-            raise ValueError('New-source initialization reference differs from the protected original asset')
-        baked_maps = json.loads(unreal.EditorAssetLibrary.get_metadata_tag(final, NATIVE_DERIVED_MAPS) or '[]')
-        if not isinstance(baked_maps, list) or any(not isinstance(name, str) for name in baked_maps):
-            raise ValueError('Existing cloth has invalid generated-map ownership metadata')
-        fg, fc, fs, fn, fi = _graph(unreal, final)
-        imports = [n for n, info in fi.items() if info["type"] == "FChaosClothAssetImportNode"]
-        terminals = [n for n, info in fi.items() if "TerminalNode" in info["type"]]
-        if imports != ["GeneratorBindings"] or len(terminals) != 1 or not old_binding:
+        return _update_existing(unreal, source_asset, binding_path, target, owner, content, packet, ownership,
+                                created, sim_mesh_path, manifest_path, before, after, guide_identities,
+                                disposable, stage_path)
+    return after, disposable
+
+
+def _update_existing(unreal, source_asset, binding_path, target, owner, content, packet, ownership, created,
+                     sim_mesh_path, manifest_path, before, after, guide_identities, disposable, stage_path,
+                     *, direct=False):
+    binding_key = "Send2UE.HairGuideCloth.BindingData"
+    final = unreal.load_asset(target)
+    if unreal.EditorAssetLibrary.get_metadata_tag(final, OWNER) != owner:
+        raise ValueError("Cloth output belongs to another asset: " + target)
+    old_content = unreal.EditorAssetLibrary.get_metadata_tag(final, CONTENT)
+    old_binding = unreal.EditorAssetLibrary.get_metadata_tag(final, binding_key)
+    old_guide_identities = unreal.EditorAssetLibrary.get_metadata_tag(final, GUIDE_IDENTITIES)
+    old_source_maximum = unreal.EditorAssetLibrary.get_metadata_tag(final, SOURCE_MAXIMUM)
+    initialization = packet.get('new_source_weight_map_defaults') if packet else None
+    if initialization is not None and _asset_disk_sha(unreal, target) != initialization.get('reference_asset_sha256'):
+        raise ValueError('New-source initialization reference differs from the protected original asset')
+    baked_maps = json.loads(unreal.EditorAssetLibrary.get_metadata_tag(final, NATIVE_DERIVED_MAPS) or '[]')
+    if not isinstance(baked_maps, list) or any(not isinstance(name, str) for name in baked_maps):
+        raise ValueError('Existing cloth has invalid generated-map ownership metadata')
+    fg, fc, fs, fn, fi = _graph(unreal, final)
+    imports = [n for n, info in fi.items() if info["type"] == "FChaosClothAssetImportNode"]
+    terminals = [n for n, info in fi.items() if "TerminalNode" in info["type"]]
+    if imports != ["GeneratorBindings"] or len(terminals) != 1 or not old_binding:
+        raise ValueError("Existing cloth graph has user changes; it remains unchanged")
+    # Solver/material-response configuration and the body collider downstream
+    # of our owned import belong to the artist. Preserve them when replacing
+    # only binding data, including a cheaper collider chosen for this hair.
+    # Geometry/weight-map/proxy nodes are not configuration overrides.
+    configs = set(fn) - set(imports) - set(terminals)
+    unsupported = {n for n in configs if not _is_collection_override(fi[n]['type']) and
+                   fi[n]['type'] not in _NATIVE_RESPONSE_SAMPLERS | _VARIABLE_NODES}
+    # Removing a Cloth LOD can leave its DeleteElement branch connected to the
+    # shared upstream collection. Preserve it only if nothing else consumes it.
+    if (any(fi[n]['type'] != 'FChaosClothAssetDeleteElementNode' for n in unsupported) or
+            any(e['fromNode'] in unsupported and e['toNode'] not in unsupported
+                for e in fs['connections'])):
+        raise ValueError("Existing cloth graph has user changes; it remains unchanged")
+    configs -= unsupported
+    incoming = {(e["toNode"], e["toPin"]): e["fromNode"] for e in fs["connections"]
+                if e["fromPin"] == "Collection"}
+    visited = set()
+    for pin in fi[terminals[0]]["inputPins"]:
+        if not pin["name"].startswith("CollectionLods["):
+            continue
+        current = incoming.get((terminals[0], pin["name"]))
+        chain = set()
+        while current in configs and current not in chain:
+            chain.add(current)
+            current = incoming.get((current, "Collection"))
+        if current != imports[0]:
             raise ValueError("Existing cloth graph has user changes; it remains unchanged")
-        # Solver/material-response configuration and the body collider downstream
-        # of our owned import belong to the artist. Preserve them when replacing
-        # only binding data, including a cheaper collider chosen for this hair.
-        # Geometry/weight-map/proxy nodes are not configuration overrides.
-        configs = set(fn) - set(imports) - set(terminals)
-        unsupported = {n for n in configs if not _is_collection_override(fi[n]['type']) and
-                       fi[n]['type'] not in _NATIVE_RESPONSE_SAMPLERS | _VARIABLE_NODES}
-        # Removing a Cloth LOD can leave its DeleteElement branch connected to the
-        # shared upstream collection. Preserve it only if nothing else consumes it.
-        if (any(fi[n]['type'] != 'FChaosClothAssetDeleteElementNode' for n in unsupported) or
-                any(e['fromNode'] in unsupported and e['toNode'] not in unsupported
-                    for e in fs['connections'])):
-            raise ValueError("Existing cloth graph has user changes; it remains unchanged")
-        configs -= unsupported
-        incoming = {(e["toNode"], e["toPin"]): e["fromNode"] for e in fs["connections"]
-                    if e["fromPin"] == "Collection"}
-        visited = set()
-        for pin in fi[terminals[0]]["inputPins"]:
-            if not pin["name"].startswith("CollectionLods["):
-                continue
-            current = incoming.get((terminals[0], pin["name"]))
-            chain = set()
-            while current in configs and current not in chain:
-                chain.add(current)
-                current = incoming.get((current, "Collection"))
-            if current != imports[0]:
-                raise ValueError("Existing cloth graph has user changes; it remains unchanged")
-            visited.update(chain)
-        dependencies = _configuration_dependencies(fi, fs['connections'], visited, imports)
-        # A parked native config may read the live collection but has no output
-        # consumer. It cannot affect any terminal. Preserve its authored values
-        # and its single input instead of requiring artists to delete it.
-        parked = set()
-        for name in configs - visited - dependencies:
-            incoming_edges = [e for e in fs['connections'] if e['toNode'] == name]
-            if (re.fullmatch(r'FChaosClothAssetSimulation\w*ConfigNode(?:_v\d+)?',fi[name]['type'])
-                    and not any(e['fromNode'] == name for e in fs['connections'])
-                    and len(incoming_edges) == 1
-                    and incoming_edges[0]['fromNode'] in visited | set(imports)
-                    and incoming_edges[0]['fromPin'] == incoming_edges[0]['toPin'] == 'Collection'):
-                parked.add(name)
-        if any(n not in visited | dependencies | parked and fi[n]['type'] not in _VARIABLE_NODES for n in configs):
-            raise ValueError('Existing cloth graph has user changes: disconnected configuration branch')
-        map_names = _asset_weight_map_names(final, fg, fc, fi, fs['connections'],
-            read_native=lambda: _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name())))
-        if initialization is not None and not set(initialization['weight_maps']) <= set(map_names.values()):
-            raise ValueError('New-source defaults refer to absent artist maps')
-        if packet is not None and validate_response_mask(packet) is not None and 'HairTipResponse' in map_names.values():
-            raise ValueError('Artist-authored HairTipResponse overrides the imported source mask')
-        response_attributes = _native_response_attributes(fi, fs['connections'], configs - parked, visited,
-                                                          effective_map_names=map_names)
-        protected_maps = set(response_attributes) | set(map_names.values())
-        response_attributes |= _selection_weight_map_attributes(fi, fs['connections'], visited | dependencies,
-                                                                protected_maps, baked_maps)
-        # GetNodeInfo exports actual property values as Unreal text, e.g.
-        # /Script/ChaosClothAsset.ChaosClothAsset'/Game/Hair/Data.Data'. Metadata
-        # alone cannot prove that the artist left the owned import unchanged.
-        previous_import = fi[imports[0]].get("properties", {})
-        reference = previous_import.get("ClothAsset")
-        if isinstance(reference, str):
-            reference = _weight_routes_module()._object_path(reference)
-        expected_references = (old_binding, old_binding + "." + old_binding.rsplit("/", 1)[-1])
-        if (reference not in expected_references or
-                str(previous_import.get("ImportLod", "")).strip() != "0"):
-            raise ValueError("Existing cloth Import values have user changes; it remains unchanged")
-        maps, route_api, route_plan = {}, None, None
-        full_graph = old_collection = None
-        if any(fi[n]['type'] == 'FChaosClothAssetWeightMapNode' for n in configs):
-            full_graph = _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
-            old_collection = _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
+        visited.update(chain)
+    dependencies = _configuration_dependencies(fi, fs['connections'], visited, imports)
+    # A parked native config may read the live collection but has no output
+    # consumer. It cannot affect any terminal. Preserve its authored values
+    # and its single input instead of requiring artists to delete it.
+    parked = set()
+    for name in configs - visited - dependencies:
+        incoming_edges = [e for e in fs['connections'] if e['toNode'] == name]
+        if (re.fullmatch(r'FChaosClothAssetSimulation\w*ConfigNode(?:_v\d+)?',fi[name]['type'])
+                and not any(e['fromNode'] == name for e in fs['connections'])
+                and len(incoming_edges) == 1
+                and incoming_edges[0]['fromNode'] in visited | set(imports)
+                and incoming_edges[0]['fromPin'] == incoming_edges[0]['toPin'] == 'Collection'):
+            parked.add(name)
+    if any(n not in visited | dependencies | parked and fi[n]['type'] not in _VARIABLE_NODES for n in configs):
+        raise ValueError('Existing cloth graph has user changes: disconnected configuration branch')
+    map_names = _asset_weight_map_names(final, fg, fc, fi, fs['connections'],
+        read_native=lambda: _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name())))
+    if initialization is not None and not set(initialization['weight_maps']) <= set(map_names.values()):
+        raise ValueError('New-source defaults refer to absent artist maps')
+    if packet is not None and validate_response_mask(packet) is not None and 'HairTipResponse' in map_names.values():
+        raise ValueError('Artist-authored HairTipResponse overrides the imported source mask')
+    response_attributes = _native_response_attributes(fi, fs['connections'], configs - parked, visited,
+                                                      effective_map_names=map_names)
+    protected_maps = set(response_attributes) | set(map_names.values())
+    response_attributes |= _selection_weight_map_attributes(fi, fs['connections'], visited | dependencies,
+                                                            protected_maps, baked_maps)
+    # GetNodeInfo exports actual property values as Unreal text, e.g.
+    # /Script/ChaosClothAsset.ChaosClothAsset'/Game/Hair/Data.Data'. Metadata
+    # alone cannot prove that the artist left the owned import unchanged.
+    previous_import = fi[imports[0]].get("properties", {})
+    reference = previous_import.get("ClothAsset")
+    if isinstance(reference, str):
+        reference = _weight_routes_module()._object_path(reference)
+    expected_references = (old_binding, old_binding + "." + old_binding.rsplit("/", 1)[-1])
+    if (reference not in expected_references or
+            str(previous_import.get("ImportLod", "")).strip() != "0"):
+        raise ValueError("Existing cloth Import values have user changes; it remains unchanged")
+    maps, route_api, route_plan = {}, None, None
+    full_graph = old_collection = None
+    if any(fi[n]['type'] == 'FChaosClothAssetWeightMapNode' for n in configs):
+        full_graph = _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
+        old_collection = _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
+        for node in full_graph['nodes']:
+            name = node['name']
+            if (node['type'] == 'FChaosClothAssetWeightMapNode'
+                    and 'VertexWeights' not in fi[name].get('properties', {})):
+                node['vertex_weights_native'] = _access_simulation_weight_map(unreal, fg, name)
+        if initialization is not None:
+            reference_maps = initialization.get('reference_weight_maps', {})
+            native_maps = _native(unreal.CodexGarmentWindAuditLibrary.audit_asset(final))['models'][0]['lods'][0]['weight_maps']
             for node in full_graph['nodes']:
-                name = node['name']
-                if (node['type'] == 'FChaosClothAssetWeightMapNode'
-                        and 'VertexWeights' not in fi[name].get('properties', {})):
-                    node['vertex_weights_native'] = _access_simulation_weight_map(unreal, fg, name)
-            if initialization is not None:
-                reference_maps = initialization.get('reference_weight_maps', {})
-                native_maps = _native(unreal.CodexGarmentWindAuditLibrary.audit_asset(final))['models'][0]['lods'][0]['weight_maps']
-                for node in full_graph['nodes']:
-                    name = map_names.get(node['name'])
-                    if node['type'] == 'FChaosClothAssetWeightMapNode' and name in initialization.get('weight_maps', {}):
-                        if name not in reference_maps or name not in native_maps:
-                            raise ValueError('New sources require the current exact artist map reference')
-                        node['vertex_weights_native'] = _reference_artist_weight_values(
-                            reference_maps[name], native_maps[name], node['props']['VertexWeights'])
-            old_native = old_collection['collections'][0]['built_mapping']
-            previous_guide_identities = None
-            if guide_identities:
-                if old_guide_identities:
-                    previous_guide_identities = _decode_guide_identities(old_guide_identities, old_native)
-                elif 'CodexParentForceKey' not in map_names.values():
-                    previous_guide_identities = _recover_previous_guide_identities(old_native, old_content,
-                                                                                  manifest_path)
-            maps = _weight_map_updates(full_graph, old_collection['collections'][0],
-                                       before['collections'][0], packet, ownership, effective_map_names=map_names,
-                                       previous_guide_identities=previous_guide_identities)
-        # Older published graphs inherit their verified G/MaxDistance data from
-        # GeneratorBindings. They do not need a second G node in this graph.
-        # Only an already-authored native route needs source rebinding here;
-        # both layouts still pass the same source/stage and final collection
-        # proofs, and artist configuration/paint remain unchanged.
-        if sim_mesh_path is not None and any(
-                info['type'] == 'FCodexClothVertexColorWeightMapNode' for info in fi.values()):
-            route_api = _weight_routes_module()
-            source_maximum = _raw_g_maximum(fi, fs['connections'])
-            full_graph = full_graph or _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
-            old_collection = old_collection or _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
-            active = {row['name']: row.get('active') is True for row in full_graph['nodes']}
-            if any(not active.get(name, False) for name, info in fi.items()
+                name = map_names.get(node['name'])
+                if node['type'] == 'FChaosClothAssetWeightMapNode' and name in initialization.get('weight_maps', {}):
+                    if name not in reference_maps or name not in native_maps:
+                        raise ValueError('New sources require the current exact artist map reference')
+                    node['vertex_weights_native'] = _reference_artist_weight_values(
+                        reference_maps[name], native_maps[name], node['props']['VertexWeights'])
+        old_native = old_collection['collections'][0]['built_mapping']
+        previous_guide_identities = None
+        if guide_identities:
+            if old_guide_identities:
+                previous_guide_identities = _decode_guide_identities(old_guide_identities, old_native)
+            elif 'CodexParentForceKey' not in map_names.values():
+                previous_guide_identities = _recover_previous_guide_identities(old_native, old_content,
+                                                                              manifest_path)
+        maps = _weight_map_updates(full_graph, old_collection['collections'][0],
+                                   before['collections'][0], packet, ownership, effective_map_names=map_names,
+                                   previous_guide_identities=previous_guide_identities)
+    # Older published graphs inherit their verified G/MaxDistance data from
+    # GeneratorBindings. They do not need a second G node in this graph.
+    # Only an already-authored native route needs source rebinding here;
+    # both layouts still pass the same source/stage and final collection
+    # proofs, and artist configuration/paint remain unchanged.
+    if sim_mesh_path is not None and any(
+            info['type'] == 'FCodexClothVertexColorWeightMapNode' for info in fi.values()):
+        route_api = _weight_routes_module()
+        source_maximum = _raw_g_maximum(fi, fs['connections'])
+        full_graph = full_graph or _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
+        old_collection = old_collection or _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
+        active = {row['name']: row.get('active') is True for row in full_graph['nodes']}
+        if any(not active.get(name, False) for name, info in fi.items()
+               if info['type'] == 'FChaosClothAssetSelectionToWeightMapNode'
+               and str(info['properties']['WeightMapName']).strip('"') in baked_maps):
+            raise ValueError('An owned native kinematic map is inactive')
+        derived = [str(info['properties']['WeightMapName']).strip('"') for info in fi.values()
                    if info['type'] == 'FChaosClothAssetSelectionToWeightMapNode'
-                   and str(info['properties']['WeightMapName']).strip('"') in baked_maps):
-                raise ValueError('An owned native kinematic map is inactive')
-            derived = [str(info['properties']['WeightMapName']).strip('"') for info in fi.values()
-                       if info['type'] == 'FChaosClothAssetSelectionToWeightMapNode'
-                       and str(info['properties']['WeightMapName']).strip('"') not in baked_maps]
-            route_plan = route_api.plan_weight_routes(fs, fi, sim_mesh_path, native_nodes=full_graph,
-                collection=old_collection['collections'][0], derived_maps=derived, allow_source_rebind=True,
-                maximum_node_name=source_maximum, effective_map_names=map_names)
-            if route_plan['remove_nodes']:
-                raise ValueError('Native G reimport must preserve authored paint nodes')
-        expected_collection = before['collections'][0]
-        # An unchanged artist route may calculate different derived values from
-        # the shared template. Use the independently evaluated artist graph as
-        # the exact publication target, while guarding the source against it.
-        has_tethers = any('LongRangeAttachmentConfig' in fi[n]['type'] for n in visited)
-        native_blend = bool(route_api and not has_tethers
-                            and route_plan['maximum'] in visited and route_plan['skinning_blend'] in visited
-                            and active.get(route_plan['maximum']) and active.get(route_plan['skinning_blend'])
-                            and not route_plan['add_nodes'] and not route_plan['update_nodes']
-                            and route_plan['before_connections'] == route_plan['after_connections'])
-        if native_blend or (not route_api and has_tethers
-                            and any('MaxDistanceConfig' in fi[n]['type'] for n in visited)):
-            expected_collection = _authored_physics_expected(unreal, final, binding_path,
-                before['collections'][0], stage_path, created, disposable, packet,
-                weight_updates={name:entry[2] for name,entry in maps.items() if entry[1] != entry[2]},
-                added_names={row[0] for row in maps.values()} | response_attributes,
-                native_skinning_blend=native_blend)
-        # If isolation itself fails, its restoration result is authoritative.
-        # Never evaluate/save a possibly uncertain reference in that case.
-        isolation = _independent_graph(unreal, final)
-        writes_started, route_changed = False, False
-        try:
-            # Never keep EdNode handles into the former shared graph.
-            fg, fc, fs, fn, fi = _graph(unreal, final)
-            writes_started = True
-            # Reflected array text may have less precision than the stored
-            # float32 paint. Avoid round-tripping unchanged authored weights.
-            map_writes = {name:entry for name,entry in maps.items() if entry[1] != entry[2]}
-            for name, (_, _, weights) in map_writes.items():
-                _write_simulation_weight_map(unreal, fg, fc, fn[name], fi[name], weights)
-            fc("UpdateNode", fn[imports[0]], json.dumps({"ClothAsset": binding_path, "ImportLod": 0}))
-            added_names = {row[0] for row in maps.values()} | response_attributes
-            verified = [None]
-            def verify_native_route(plan, current_nodes):
-                unreal.DataflowBlueprintLibrary.evaluate_terminal_node_by_name(fg, terminals[0], final)
-                actual = _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
-                _verify_published_collection(actual, expected_collection, added_names, packet)
-                verified[0] = actual
+                   and str(info['properties']['WeightMapName']).strip('"') not in baked_maps]
+        route_plan = route_api.plan_weight_routes(fs, fi, sim_mesh_path, native_nodes=full_graph,
+            collection=old_collection['collections'][0], derived_maps=derived, allow_source_rebind=True,
+            maximum_node_name=source_maximum, effective_map_names=map_names)
+        if route_plan['remove_nodes']:
+            raise ValueError('Native G reimport must preserve authored paint nodes')
+    expected_collection = before['collections'][0]
+    # An unchanged artist route may calculate different derived values from
+    # the shared template. Use the independently evaluated artist graph as
+    # the exact publication target, while guarding the source against it.
+    has_tethers = any('LongRangeAttachmentConfig' in fi[n]['type'] for n in visited)
+    native_blend = bool(route_api and not has_tethers
+                        and route_plan['maximum'] in visited and route_plan['skinning_blend'] in visited
+                        and active.get(route_plan['maximum']) and active.get(route_plan['skinning_blend'])
+                        and not route_plan['add_nodes'] and not route_plan['update_nodes']
+                        and route_plan['before_connections'] == route_plan['after_connections'])
+    if not direct and (native_blend or (not route_api and has_tethers
+                        and any('MaxDistanceConfig' in fi[n]['type'] for n in visited))):
+        expected_collection = _authored_physics_expected(unreal, final, binding_path,
+            before['collections'][0], stage_path, created, disposable, packet,
+            weight_updates={name:entry[2] for name,entry in maps.items() if entry[1] != entry[2]},
+            added_names={row[0] for row in maps.values()} | response_attributes,
+            native_skinning_blend=native_blend)
+    # If isolation itself fails, its restoration result is authoritative.
+    # Never evaluate/save a possibly uncertain reference in that case.
+    if direct:
+        audit_before = _cloth_audit(unreal, target)
+        graph_before = _graph_snapshot(unreal, final)
+    isolation = _independent_graph(unreal, final)
+    writes_started, route_changed = False, False
+    try:
+        # Never keep EdNode handles into the former shared graph.
+        fg, fc, fs, fn, fi = _graph(unreal, final)
+        writes_started = True
+        # Reflected array text may have less precision than the stored
+        # float32 paint. Avoid round-tripping unchanged authored weights.
+        map_writes = {name:entry for name,entry in maps.items() if entry[1] != entry[2]}
+        for name, (_, _, weights) in map_writes.items():
+            _write_simulation_weight_map(unreal, fg, fc, fn[name], fi[name], weights)
+        fc("UpdateNode", fn[imports[0]], json.dumps({"ClothAsset": binding_path, "ImportLod": 0}))
+        added_names = {row[0] for row in maps.values()} | response_attributes
+        verified = [None]
+        def verify_native_route(plan, current_nodes):
+            unreal.DataflowBlueprintLibrary.evaluate_terminal_node_by_name(fg, terminals[0], final)
+            if direct:
+                _verify_direct_publication(audit_before, _cloth_audit(unreal, target),
+                    _cloth_audit(unreal, binding_path), {row[0]: row[2] for row in maps.values()},
+                    has_tethers=has_tethers, old_binding=_cloth_audit(unreal, old_binding))
+                _verify_same_graph(graph_before, _graph_snapshot(unreal, final), imports[0], map_writes)
+                verified[0] = after
                 return True
-            if route_api:
-                # The import and paint edits legitimately changed this graph
-                # since preflight. Re-read and guard the exact installation.
-                fg, fc, fs, fn, fi = _graph(unreal, final)
-                native = _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
-                route_plan = route_api.plan_weight_routes(fs, fi, sim_mesh_path, native_nodes=native,
-                    collection=old_collection['collections'][0], derived_maps=derived, allow_source_rebind=True,
-                    maximum_node_name=source_maximum,
-                    effective_map_names=_asset_weight_map_names(final, fg, fc, fi, fs['connections'],
-                        read_native=lambda: _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))))
-                installed = route_api.install_weight_routes(fg, fc, fs, fi, fn, route_plan,
-                    verify=verify_native_route, read_native=lambda: _native(
-                        unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name())))
-                route_changed = installed['changed']
-                fg, fc, fs, fn, fi = _graph(unreal, final)
-            if verified[0] is None:
-                verify_native_route(route_plan, fn)
-            after = verified[0]
-            if guide_identities:
-                _decode_guide_identities(guide_identities, after['collections'][0]['built_mapping'])
-            unreal.EditorAssetLibrary.set_metadata_tag(final, CONTENT, content)
-            unreal.EditorAssetLibrary.set_metadata_tag(final, binding_key, binding_path)
-            if guide_identities:
-                unreal.EditorAssetLibrary.set_metadata_tag(final, GUIDE_IDENTITIES, guide_identities)
-            elif old_guide_identities:
+            actual = _native(unreal.CodexClothToolsLibrary.dump_cloth_collection_colors(target))
+            _verify_published_collection(actual, expected_collection, added_names, packet)
+            verified[0] = actual
+            return True
+        if route_api:
+            # The import and paint edits legitimately changed this graph
+            # since preflight. Re-read and guard the exact installation.
+            fg, fc, fs, fn, fi = _graph(unreal, final)
+            native = _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))
+            route_plan = route_api.plan_weight_routes(fs, fi, sim_mesh_path, native_nodes=native,
+                collection=old_collection['collections'][0], derived_maps=derived, allow_source_rebind=True,
+                maximum_node_name=source_maximum,
+                effective_map_names=_asset_weight_map_names(final, fg, fc, fi, fs['connections'],
+                    read_native=lambda: _native(unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name()))))
+            installed = route_api.install_weight_routes(fg, fc, fs, fi, fn, route_plan,
+                verify=verify_native_route, read_native=lambda: _native(
+                    unreal.CodexClothToolsLibrary.dump_dataflow_nodes(fg.get_path_name())))
+            route_changed = installed['changed']
+            fg, fc, fs, fn, fi = _graph(unreal, final)
+        if verified[0] is None:
+            verify_native_route(route_plan, fn)
+        after = verified[0]
+        if guide_identities:
+            _decode_guide_identities(guide_identities, after['collections'][0]['built_mapping'])
+        unreal.EditorAssetLibrary.set_metadata_tag(final, CONTENT, content)
+        unreal.EditorAssetLibrary.set_metadata_tag(final, binding_key, binding_path)
+        if guide_identities:
+            unreal.EditorAssetLibrary.set_metadata_tag(final, GUIDE_IDENTITIES, guide_identities)
+        elif old_guide_identities:
+            unreal.EditorAssetLibrary.remove_metadata_tag(final, GUIDE_IDENTITIES)
+        if route_api:
+            unreal.EditorAssetLibrary.set_metadata_tag(final, SOURCE_MAXIMUM, source_maximum)
+        _save_cloth(unreal, final, "Updated cloth could not be saved")
+    except Exception as error:
+        try:
+            if not isolation and getattr(error, 'rollback_complete', True) is False:
+                raise RuntimeError('Native route rollback is uncertain; asset dependencies are retained')
+            if isolation:
+                _restore_graph(unreal, final, isolation)
+                fg = _graph(unreal, final)[0]
+            elif writes_started:
+                if route_changed:
+                    _restore_native_routes(unreal, final, route_plan)
+                    fg, fc, fs, fn, fi = _graph(unreal, final)
+                for name, (_, values, _) in map_writes.items():
+                    _write_simulation_weight_map(unreal, fg, fc, fn[name], fi[name], values)
+                fc("UpdateNode", fn[imports[0]], json.dumps({"ClothAsset": old_binding, "ImportLod": 0}))
+            unreal.DataflowBlueprintLibrary.evaluate_terminal_node_by_name(fg, terminals[0], final)
+            if direct:
+                restored = _cloth_audit(unreal, target)
+                fields = ('geometry_sha256', 'weight_maps_sha256')
+                if (len(restored) != len(audit_before) or any(
+                        [old[k] for k in fields] != [new[k] for k in fields] or
+                        _property_values(old) != _property_values(new)
+                        for old, new in zip(audit_before, restored))):
+                    raise RuntimeError('Previous cloth result was not restored exactly')
+            unreal.EditorAssetLibrary.set_metadata_tag(final, CONTENT, old_content)
+            unreal.EditorAssetLibrary.set_metadata_tag(final, binding_key, old_binding)
+            if old_guide_identities:
+                unreal.EditorAssetLibrary.set_metadata_tag(final, GUIDE_IDENTITIES, old_guide_identities)
+            elif guide_identities:
                 unreal.EditorAssetLibrary.remove_metadata_tag(final, GUIDE_IDENTITIES)
             if route_api:
-                unreal.EditorAssetLibrary.set_metadata_tag(final, SOURCE_MAXIMUM, source_maximum)
-            _save_cloth(unreal, final, "Updated cloth could not be saved")
-        except Exception as error:
-            try:
-                if not isolation and getattr(error, 'rollback_complete', True) is False:
-                    raise RuntimeError('Native route rollback is uncertain; asset dependencies are retained')
-                if isolation:
-                    _restore_graph(unreal, final, isolation)
-                    fg = _graph(unreal, final)[0]
-                elif writes_started:
-                    if route_changed:
-                        _restore_native_routes(unreal, final, route_plan)
-                        fg, fc, fs, fn, fi = _graph(unreal, final)
-                    for name, (_, values, _) in map_writes.items():
-                        _write_simulation_weight_map(unreal, fg, fc, fn[name], fi[name], values)
-                    fc("UpdateNode", fn[imports[0]], json.dumps({"ClothAsset": old_binding, "ImportLod": 0}))
-                unreal.DataflowBlueprintLibrary.evaluate_terminal_node_by_name(fg, terminals[0], final)
-                unreal.EditorAssetLibrary.set_metadata_tag(final, CONTENT, old_content)
-                unreal.EditorAssetLibrary.set_metadata_tag(final, binding_key, old_binding)
-                if old_guide_identities:
-                    unreal.EditorAssetLibrary.set_metadata_tag(final, GUIDE_IDENTITIES, old_guide_identities)
-                elif guide_identities:
-                    unreal.EditorAssetLibrary.remove_metadata_tag(final, GUIDE_IDENTITIES)
-                if route_api:
-                    if old_source_maximum:
-                        unreal.EditorAssetLibrary.set_metadata_tag(final, SOURCE_MAXIMUM, old_source_maximum)
-                    else:
-                        unreal.EditorAssetLibrary.remove_metadata_tag(final, SOURCE_MAXIMUM)
-                # An external original was never edited. Persist only the
-                # restored Cloth reference/collection, not the shared graph.
-                if not unreal.EditorAssetLibrary.save_loaded_asset(final):
-                    raise RuntimeError("Restored Cloth could not be saved: " + target)
-                if isolation:
-                    _delete_created(unreal, [isolation["path"]])
-            except Exception as rollback:
-                raise _RetainDependenciesError(str(error) + "; Cloth rollback failed: " + str(rollback)) from error
-            raise
+                if old_source_maximum:
+                    unreal.EditorAssetLibrary.set_metadata_tag(final, SOURCE_MAXIMUM, old_source_maximum)
+                else:
+                    unreal.EditorAssetLibrary.remove_metadata_tag(final, SOURCE_MAXIMUM)
+            # An external original was never edited. Persist only the
+            # restored Cloth reference/collection, not the shared graph.
+            if not unreal.EditorAssetLibrary.save_loaded_asset(final):
+                raise RuntimeError("Restored Cloth could not be saved: " + target)
+            if isolation:
+                _delete_created(unreal, [isolation["path"]])
+        except Exception as rollback:
+            raise _RetainDependenciesError(str(error) + "; Cloth rollback failed: " + str(rollback)) from error
+        raise
     return after, disposable
 
 
@@ -2636,7 +2828,9 @@ def _build_in_editor(record, output_directory, created, committed):
         if not _graph_owned_by(source_graph, source):
             created.append(_path(source_graph.get_path_name()))
         created.append(source_path)
-    ownership = normalize_ownership(initial["collections"][0]["built_mapping"], packet)
+    ownership = initial.pop('verified_ownership', None)
+    if ownership is None:
+        ownership = normalize_ownership(initial["collections"][0]["built_mapping"], packet)
     # Sharing a USkeleton does not guarantee identical imported reference-pose
     # scales. The native helper uses the actual leader's reference skeleton,
     # after checking bone identity, without transferring or repainting weights.
@@ -2646,16 +2840,12 @@ def _build_in_editor(record, output_directory, created, committed):
     if unreal.EditorAssetLibrary.does_asset_exist(binding_path):
         raise ValueError("Cloth binding destination already exists: " + binding_path)
     created.append(binding_path)
-    preview = _native(unreal.CodexClothToolsLibrary.repair_cloth_proxy_bindings(
-        source_path, binding_path, str(ownership_path), False), output / "binding_preview.json")
     render_only_count = len(ownership["render_only_vertex_indices"])
     curve_count = sum(t >= 0. for t in ownership.get('render_curve_factors', []))
-    _verify_curve_binding(preview, curve_count)
-    _verify_render_only_binding(preview, render_only_count)
-    if type(preview.get('lods')) is not int or preview['lods'] != 1:
-        raise RuntimeError('Cloth binding preview must contain exactly one LOD')
+    # The native helper solves and checks every vertex before it creates its new
+    # output package. A separate dry run would only repeat the same calculation.
     repaired = _native(unreal.CodexClothToolsLibrary.repair_cloth_proxy_bindings(
-        source_path, binding_path, str(ownership_path), True))
+        source_path, binding_path, str(ownership_path), True), output / "binding_receipt.json")
     if type(repaired.get('lods')) is not int or repaired['lods'] != 1:
         raise RuntimeError('Generated cloth binding must contain exactly one LOD')
     _verify_render_only_binding(repaired, render_only_count)
@@ -2664,7 +2854,8 @@ def _build_in_editor(record, output_directory, created, committed):
     if not binding or not unreal.EditorAssetLibrary.save_loaded_asset(binding):
         raise RuntimeError("Validated binding collection could not be saved")
     final = _publish(unreal, source, binding_path, target, owner, content, packet, ownership,
-                     sim_mesh_path=record['sim_asset_path'], manifest_path=record['manifest_path'])
+                     sim_mesh_path=record['sim_asset_path'], manifest_path=record['manifest_path'],
+                     source_audit=initial)
     committed[0] = True
     native = final["collections"][0]["built_mapping"]
     receipt = {"verified": True, "version": record["version"], "cloth_asset_path": target,

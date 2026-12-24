@@ -6,7 +6,7 @@ MODULE=Path(__file__).resolve().parents[1]/'src/addons/send2ue/core/export_selec
 class Obj(dict):
     __hash__=object.__hash__
     def __init__(self,name,kind,parent=None):
-        super().__init__();self.name=name;self.type=kind;self.parent=parent
+        super().__init__();self.name=self.name_full=name;self.type=kind;self.parent=parent
         self.users_collection=[];self.modifiers=[];self.hide_viewport=True;self.hide_render=True;self.hide_select=True;self.hidden=True
     def __bool__(self):return True
     def __eq__(self,o):return self is o
