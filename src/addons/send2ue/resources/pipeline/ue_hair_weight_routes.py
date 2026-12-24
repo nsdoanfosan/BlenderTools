@@ -62,7 +62,9 @@ def _name(value):
 def _object_path(value):
     text = str(value).strip()
     typed = re.fullmatch(r"[A-Za-z0-9_./]+'([^']+)'", text)
-    return typed.group(1) if typed else text
+    path = typed.group(1) if typed else text
+    # UE 5.9 Dataflow can report the Content Browser's virtual Game mount.
+    return path.removeprefix('/All') if path.startswith('/All/Game/') else path
 
 
 def _flat_struct(value):

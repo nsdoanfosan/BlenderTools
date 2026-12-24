@@ -234,3 +234,4 @@ def store_render(mesh, values):
     if attr.domain != 'POINT' or attr.data_type != 'FLOAT' or len(attr.data) != len(values):
         raise ValueError('Invalid render curve-parameter attribute')
     attr.data.foreach_set('value', values)
+

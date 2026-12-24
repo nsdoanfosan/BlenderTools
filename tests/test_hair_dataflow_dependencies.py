@@ -284,7 +284,8 @@ class NativeGPublicationTests(unittest.TestCase):
         graph = h.graph(final)
         self.assertEqual(source_graph.snapshot(), before)
         self.assertEqual(set(graph.nodes), {'ClothAssetTerminal', 'GeneratorBindings', 'GuideOwnG',
-            'ArtistMaxDistance', 'ArtistSelection', 'ReadSelection', 'SimulationKinematicBlend'})
+            'ArtistMaxDistance', 'ArtistSelection', 'ReadSelection', 'SimulationKinematicBlend',
+            'HairSkinCollisionCadence'})
         self.assertEqual(graph.nodes['GuideOwnG'].node_type, 'FCodexClothVertexColorWeightMapNode')
         self.assertEqual(graph.nodes['ArtistMaxDistance'].properties,
                          source_graph.nodes['ArtistMaxDistance'].properties)
@@ -294,9 +295,10 @@ class NativeGPublicationTests(unittest.TestCase):
         self.assertIn(edge('GuideOwnG', 'WeightMapName', 'ArtistMaxDistance', 'MaxDistance.WeightMap'), graph.connections)
         self.assertIn(edge('ArtistMaxDistance', 'KinematicVertices3D', 'SimulationKinematicBlend',
                            'KinematicVertices3D.StringValue'), graph.connections)
-        for i in range(3):
-            self.assertIn(edge('SimulationKinematicBlend', 'Collection', 'ClothAssetTerminal', f'CollectionLods[{i}]'),
-                          graph.connections)
+        self.assertIn(edge('SimulationKinematicBlend', 'Collection', 'HairSkinCollisionCadence', 'Collection'),
+                      graph.connections)
+        self.assertEqual([e for e in graph.connections if e['toNode'] == 'ClothAssetTerminal'],
+                         [edge('HairSkinCollisionCadence', 'Collection', 'ClothAssetTerminal', 'CollectionLods[0]')])
 
     def test_reimport_accepts_g_in_binding_without_rewriting_legacy_final_graph(self):
         for external in (False, True):

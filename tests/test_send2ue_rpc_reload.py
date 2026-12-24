@@ -16,9 +16,34 @@ spec = importlib.util.spec_from_file_location(PACKAGE + '.factory', RPC_PATH / '
 factory = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = factory
 spec.loader.exec_module(factory)
+base_server = importlib.import_module(PACKAGE + '.base_server')
 
 
 class TestRPCReload(unittest.TestCase):
+    def test_registration_installs_the_requested_callable_and_replaces_it(self):
+        server = base_server.BaseRPCServer.__new__(base_server.BaseRPCServer)
+        server.is_thread = False
+        server.server = mock.Mock()
+        for value in (1, 2):
+            server.add_new_callable('probe', f'def probe(): return {value}', [])
+            registered, name = server.server.register_function.call_args.args
+            self.assertEqual(name, 'probe')
+            self.assertEqual(registered(), value)
+        self.assertEqual(server.server.register_function.call_count, 2)
+
+    def test_threaded_registration_dispatches_through_the_main_thread_wrapper(self):
+        server = mock.Mock(is_thread=True)
+        base_server.BaseRPCServer.add_new_callable(server, 'probe', 'def probe(x): return x + 1', [])
+        self.assertEqual(server.thread_safe_call.call_args.args[0](4), 5)
+        server.server.register_function.assert_called_once_with(server.thread_safe_call.return_value, 'probe')
+
+    def test_missing_or_non_callable_definition_does_not_report_success(self):
+        server = mock.Mock(is_thread=False)
+        for source in ('def other(): pass', 'probe = 42'):
+            with self.assertRaisesRegex(ValueError, 'probe'):
+                base_server.BaseRPCServer.add_new_callable(server, 'probe', source, [])
+        server.server.register_function.assert_not_called()
+
     def test_decorated_call_uses_current_function_after_source_lines_move(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'reload_fixture.py'

@@ -401,6 +401,17 @@ class WeightRouteTests(unittest.TestCase):
         model.infos['SimulationGreenWeights']['properties']['SourceMesh'] = '/Game/Hair_GuideSim'
         self.assertEqual(model.infos, original)
 
+    def test_ue59_virtual_game_mount_keeps_existing_native_green_source(self):
+        graph, infos, native, collection, plan = self.plan()
+        model = NativeModel(graph, infos, native)
+        M.install_weight_routes(None, model.call, graph, infos, model.handles(), plan,
+                                verify=lambda *_: True, read_native=model.read_native)
+        model.infos['SimulationGreenWeights']['properties']['SourceMesh'] = (
+            "/Script/Engine.SkeletalMesh'/All/Game/Hair_GuideSim.Hair_GuideSim'")
+        again = M.plan_weight_routes(model.state(), model.infos, '/Game/Hair_GuideSim',
+            native_nodes=model.read_native(), collection=collection, derived_maps=['Travel'])
+        self.assertEqual(again['update_nodes'], [])
+
     def test_failed_rebind_verification_restores_original_source_reference(self):
         graph, infos, native, collection, plan = self.plan()
         model = NativeModel(graph, infos, native)

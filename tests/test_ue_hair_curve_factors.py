@@ -84,7 +84,7 @@ class GuideParameterTests(unittest.TestCase):
         M._verify_curve_binding(dict(preview, compiled_source_curve_storage_verified=True), 15, built=True)
         M._verify_curve_binding({}, 0, built=True)
 
-    def test_stale_native_preview_stops_before_binding_creation_or_publication(self):
+    def test_stale_native_binding_is_never_published(self):
         for version, error in ((1, 'version 2 is required'), (2, 'connected-edge')):
             with self.subTest(version=version):
                 self.assert_stale_preview_stops(version, error)
@@ -104,17 +104,17 @@ class GuideParameterTests(unittest.TestCase):
             return object(), {'source_request_assets': [source_path], 'collections': [{'built_mapping': built}]}
 
         repair = unreal.CodexClothToolsLibrary.repair_cloth_proxy_bindings
-        stale = {'success': True, 'source_curve_binding_version': version, 'source_curve_bound_vertices': 3}
+        stale = {'success': True, 'lods': 1, 'source_curve_binding_version': version, 'source_curve_bound_vertices': 3}
         repair.return_value = json.dumps(stale)
         with tempfile.TemporaryDirectory() as root, patch.dict('sys.modules', unreal=unreal), \
                 patch.object(M, '_build_source', side_effect=build_source), patch.object(M, '_publish') as publish:
             with self.assertRaisesRegex(RuntimeError, error):
                 M.build_in_editor(file_record(root, packet), root)
-            self.assertEqual(json.loads((Path(root) / 'binding_preview.json').read_text()), stale)
+            self.assertEqual(json.loads((Path(root) / 'binding_receipt.json').read_text()), stale)
             self.assertFalse((Path(root) / 'receipt.json').exists())
         repair.assert_called_once()
         source, binding, _, write = repair.call_args.args
-        self.assertFalse(write)
+        self.assertTrue(write)
         self.assertTrue(binding.endswith('/CA_BindingData'))
         library.delete_asset.assert_called_once_with(source)
         self.assertFalse(request_assets)

@@ -78,6 +78,15 @@ does not infer ownership from distance. Unresolved ownership still defers cloth
 generation. Conversion receipts include the native-island-to-spline crosswalk,
 sample/guide counts, geometry counts, center and weight errors, and recipe version.
 
+Two simulation tips can fall within the same 0.0002 cm FBX import tolerance.
+The receiver checks every incident triangle against the source vertex and
+its neighbors. Each disputed source point must occur exactly once and retain
+its complete set of adjacent triangles. The original guide ID and curve
+parameter then follow from that point. A missing tip, a split or welded
+fan, conflicting paint, or multiple matching fans stop the build. The
+render mesh still rejects candidates from different guides. See
+`tests/test_ue_hair_guide_identity.py` for the reordered and welded cases.
+
 Hair Tool's Prism generator filters source islands in `Pre-Split Edges` and then
 rewrites `src_island_index` using the remaining mesh islands. Those compact IDs
 are not original spline IDs. Ribbon export therefore compares the carried

@@ -24,22 +24,23 @@ class SourceSelectionTests(unittest.TestCase):
             objects=[unit,current,legacy,rig,temporary])))
         saved=sys.modules.get('bpy');sys.modules['bpy']=bpy
         try:
-            spec=importlib.util.spec_from_file_location('source_rules',ADDON/'core/export_selection.py')
+            spec=importlib.util.spec_from_file_location('_selection_regression.source_rules',ADDON/'core/export_selection.py')
             rules=importlib.util.module_from_spec(spec);spec.loader.exec_module(rules)
         finally:
             if saved is None:sys.modules.pop('bpy',None)
             else:sys.modules['bpy']=saved
         rules._rules=({'Ornament':unit},{'Ornament'},{'Ornament':{current}})
-        self.assertTrue(rules.includes(rig))
         tree=ast.parse((ADDON/'core/utilities.py').read_text(encoding='utf8'))
         fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='select_all_children')
         package=types.ModuleType('_selection_regression');package.__path__=[]
+        package.park_spline_export=types.SimpleNamespace(source_for_export=lambda obj:obj)
         package.export_selection=rules
         package.hair_tool_export=types.SimpleNamespace(is_prepared_source=lambda _:False)
         sys.modules[package.__name__]=package
         context={'__package__':package.__name__,'bpy':bpy,'PreFixToken':[],
                  'get_meshes_using_armature_modifier':lambda _:[ ]}
         try:
+            self.assertTrue(rules.includes(rig))
             exec(compile(ast.Module(body=[fn],type_ignores=[]),'<recursive-selector>','exec'),context)
             # Both children are members: a hook has re-linked the legacy mesh.
             context['select_all_children'](unit,'MESH',required_collection=

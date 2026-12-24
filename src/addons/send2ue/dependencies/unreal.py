@@ -978,15 +978,33 @@ class Unreal:
 
 
 class UnrealImportAsset(Unreal):
-    @staticmethod
-    def preserved_morph_threshold(names, maxima, requested):
-        if not names:
-            return float(requested)
+    # Unreal's FBX importer ignores point moves up to THRESH_POINTS_ARE_SAME
+    # and then drops a morph that has no moved points left.
+    IMPORTER_STILL_CM = 2e-5
+
+    @classmethod
+    def still_morphs(cls, names, maxima):
+        """Existing morphs that the source still has but that move no vertex here.
+
+        Unreal cannot store them, so their names disappear on reimport without
+        changing the shape. A name absent from the source, or a source in which
+        nothing moves any more, is a real loss and stops the import.
+        """
         missing = sorted(name for name in names
-                         if maxima.get(name, 0) <= 0 or not math.isfinite(maxima[name]))
+                         if name not in maxima or not math.isfinite(maxima[name]))
         if missing:
             raise RuntimeError('Source export would remove existing morphs: ' + ', '.join(missing))
-        return min(float(requested), min(maxima[name] for name in names) * .999)
+        still = {name for name in names if maxima[name] <= cls.IMPORTER_STILL_CM}
+        if still and len(still) == len(names):
+            raise RuntimeError('Source export would remove existing morphs: ' + ', '.join(sorted(still)))
+        return still
+
+    @classmethod
+    def preserved_morph_threshold(cls, names, maxima, requested):
+        moving = set(names) - cls.still_morphs(names, maxima)
+        if not moving:
+            return float(requested)
+        return min(float(requested), min(maxima[name] for name in moving) * .999)
 
     def __init__(self, file_path, asset_data, property_data):
         """
@@ -1106,6 +1124,11 @@ class UnrealImportAsset(Unreal):
                     # The names come from the existing asset, not a character list.
                     requested = float(import_data.get_editor_property('morph_threshold_position'))
                     threshold = self.preserved_morph_threshold(self._morph_names_before, maxima, requested)
+                    still = self.still_morphs(self._morph_names_before, maxima)
+                    if still:
+                        self._morph_names_before -= still
+                        unreal.log_warning(str(len(still)) + ' existing morphs no longer move this mesh and will be '
+                                           'removed: ' + ', '.join(sorted(still)))
                     threshold = self.set_retained_morph_threshold(existing, threshold)
                     if threshold < requested:
                         import_data.set_editor_property('morph_threshold_position', threshold)

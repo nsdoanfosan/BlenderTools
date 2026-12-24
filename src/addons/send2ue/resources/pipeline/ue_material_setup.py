@@ -17,6 +17,7 @@ process_mesh(asset_path) 를 RPC 로 호출한다. 수동 실행도 가능.
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -503,6 +504,10 @@ OPACITY_ALPHA_COVERAGE_THRESHOLD = 0.3333
 # import 되는 StaticMesh 를 자동으로 Nanite 로 등록할지(반투명 머티리얼 메쉬는 자동 제외).
 ENABLE_NANITE = True
 ENABLE_SKELETAL_NANITE_VOXELIZE = True
+# 에셋 메타데이터 태그 Send2UE.Nanite=off 인 메쉬는 재전송해도 Nanite 를 켜지 않는다.
+NANITE_OPT_OUT_TAG = "Send2UE.Nanite"
+# 이보다 무거운 메쉬는 100% fallback 의 레이트레이싱 메모리가 커서 AUTO 를 유지한다.
+NANITE_FULL_FALLBACK_MAX_TRIANGLES = 500000
 DYNAMIC_WIND_JSON_SUFFIX = "_dynamic_wind_import_from_megaplant_groups.json"
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1747,12 +1752,69 @@ def _set_nanite_bool(nanite, property_name: str, value) -> bool:
         return False
 
 
+def _nanite_opted_out(mesh) -> bool:
+    """True when the asset carries the metadata tag Send2UE.Nanite=off."""
+    try:
+        value = unreal.EditorAssetLibrary.get_metadata_tag(mesh, NANITE_OPT_OUT_TAG)
+    except Exception as exc:
+        _warn(f"  {NANITE_OPT_OUT_TAG} tag could not be read: {exc}")
+        return False
+    return str(value or "").strip().casefold() == "off"
+
+
+def _source_triangle_count(mesh):
+    """Source triangles, or None. LOD0 of a Nanite mesh can be a reduced fallback."""
+    try:
+        if isinstance(mesh, unreal.StaticMesh):
+            return max(mesh.get_num_triangles(0), mesh.get_num_nanite_triangles()) or None
+        # Reading the vertex count waits for a running build; the tags are stale until then.
+        unreal.get_editor_subsystem(
+            unreal.SkeletalMeshEditorSubsystem
+        ).get_num_verts(mesh, 0)
+        asset_data = unreal.AssetRegistryHelpers.create_asset_data(mesh)
+        return max(
+            int(_asset_data_tag_value(asset_data, tag) or 0)
+            for tag in ("Triangles", "NaniteTriangles")
+        ) or None
+    except Exception:
+        return None
+
+
+def _set_nanite_surface_defaults(mesh, nanite) -> bool:
+    """Use source tangents and a full fallback unless an artist chose a fallback."""
+    try:
+        targets = unreal.NaniteFallbackTarget
+        if (
+            nanite.get_editor_property("fallback_target") != targets.AUTO
+            or float(nanite.get_editor_property("fallback_percent_triangles")) != 1.0
+        ):
+            return False
+    except Exception:
+        return False  # Older engines have no fallback target.
+    changed = _set_nanite_bool(nanite, "explicit_tangents", True)
+    triangles = _source_triangle_count(mesh)
+    if triangles is not None and triangles > NANITE_FULL_FALLBACK_MAX_TRIANGLES:
+        _log(
+            f"  Nanite fallback kept on AUTO: {triangles} triangles is above "
+            f"{NANITE_FULL_FALLBACK_MAX_TRIANGLES}"
+        )
+        return changed
+    try:
+        # The percentage is already 1.0 here; AUTO is what ignores it.
+        nanite.set_editor_property("fallback_target", targets.PERCENT_TRIANGLES)
+    except Exception as exc:
+        _warn(f"  Nanite fallback_target set failed: {exc}")
+        return changed
+    return True
+
+
 def _set_nanite(
     mesh,
     enabled: bool,
     shape_preservation=None,
     voxel_ndf=None,
     voxel_opacity=None,
+    surface_defaults: bool = False,
 ) -> bool:
     """Set mesh Nanite settings. Returns True when any value changed."""
     # The material post-import pass must not undo the importer's morph guard.
@@ -1760,6 +1822,9 @@ def _set_nanite(
     if _is_skeletal_mesh(mesh) and mesh.get_editor_property("morph_targets"):
         enabled = False
         _log("  Skeletal morph targets detected: using classic skinned rendering")
+    if enabled and _nanite_opted_out(mesh):
+        enabled = False
+        _log(f"  Nanite kept off by metadata tag {NANITE_OPT_OUT_TAG}=off")
     nanite = mesh.get_editor_property("nanite_settings")
     changed = False
     if bool(nanite.get_editor_property("enabled")) != enabled:
@@ -1769,6 +1834,8 @@ def _set_nanite(
         changed = _set_nanite_shape_preservation(nanite, shape_preservation) or changed
         changed = _set_nanite_bool(nanite, "voxel_ndf", voxel_ndf) or changed
         changed = _set_nanite_bool(nanite, "voxel_opacity", voxel_opacity) or changed
+        if surface_defaults:
+            changed = _set_nanite_surface_defaults(mesh, nanite) or changed
     if not changed:
         return False
     mesh.set_editor_property("nanite_settings", nanite)
@@ -2060,6 +2127,17 @@ def _uses_tree_material_preset(data: dict, mesh_path: str) -> bool:
     )
 
 
+def _uses_surface_nanite_defaults(data: dict, mesh_path: str) -> bool:
+    """True for a known material set without hair, tree or foliage."""
+    if not data or _uses_tree_material_preset(data, mesh_path):
+        return False
+    entries = [e for e in data.get("materials", []) if isinstance(e, dict)]
+    return all(
+        _master_preset(data, entry, mesh_path).get("key") not in ("hair", "tree")
+        for entry in entries or [{}]
+    )
+
+
 def _uses_verified_hair_uv_payload(data: dict, mesh_path: str) -> bool:
     """True only for tagged Hair Tool v3 data whose UV payload was authored."""
     if not isinstance(data, dict):
@@ -2096,6 +2174,19 @@ def _set_skeletal_material_nanite(mesh, data, mesh_path):
         if isinstance(entry, dict)
     )
     enabled = not _is_translucent(data)
+    # The serialized slot can already have a glass MI while the source JSON
+    # still describes an opaque base. Respect the effective MI override too.
+    if enabled:
+        _, slots = _mesh_material_entries(mesh)
+        for index, slot in enumerate(slots):
+            interface = slot.get_editor_property("material_interface")
+            if interface is None:
+                continue
+            blend = interface.get_blend_mode()
+            if blend not in (unreal.BlendMode.BLEND_OPAQUE, unreal.BlendMode.BLEND_MASKED):
+                _log(f"  Skeletal Nanite disabled for slot {index} ({blend}): {mesh_path}")
+                enabled = False
+                break
     if uses_hair:
         enabled = enabled and bool(
             mesh.get_editor_property("nanite_settings").get_editor_property("enabled")
@@ -2109,7 +2200,8 @@ def _set_skeletal_material_nanite(mesh, data, mesh_path):
         and _uses_tree_material_preset(data, mesh_path)
         else None
     )
-    return _set_nanite(mesh, enabled, voxelize)
+    surface = _uses_surface_nanite_defaults(data, mesh_path)
+    return _set_nanite(mesh, enabled, voxelize, None, None, surface)
 
 
 def _load_master_material(preset: dict):
@@ -3534,6 +3626,8 @@ def reimport_textures_from_json(json_path: str) -> int:
     imported = 0
     seen = set()
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # BAT variants only reference their parent's maps.
         preset = _master_preset(data, entry)
         for layer in _entry_layers(entry, preset):
             for texture in layer.get("textures", []):
@@ -4295,6 +4389,170 @@ def _save_layer_backed_material(helper, mi, layer_asset, layer_path):
         _log(f"  layer-backed MI render parameters refreshed: {mi.get_path_name()}")
         return True
     return False
+
+
+def _bat_layer_maps(layer):
+    maps = {}
+    for value in layer.get_editor_property("texture_parameter_values"):
+        role, association, index = _texture_parameter_binding(value)
+        if (association, index) != ("GLOBAL_PARAMETER", -1) or role in maps:
+            raise RuntimeError(f"Ambiguous BAT texture role: {role}")
+        texture = value.get_editor_property("parameter_value")
+        if not _is_texture2d(texture):
+            raise RuntimeError(f"Missing BAT Texture2D: {role}")
+        maps[role] = texture.get_path_name().split(".", 1)[0]
+    return maps
+
+
+def _bat_texture_record(path, item):
+    """Bind the exact original import filename and digest to the same source record."""
+    asset_data = unreal.EditorAssetLibrary.find_asset_data(path)
+    try:
+        sources = json.loads(_asset_data_tag_value(asset_data, "AssetImportData"))
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"BAT import metadata missing: {path}") from exc
+    if isinstance(sources, dict):
+        sources = [sources]
+    if not isinstance(sources, list) or len(sources) != 1 or not isinstance(sources[0], dict):
+        raise RuntimeError(f"Ambiguous BAT import metadata: {path}")
+    imported = str(sources[0].get("RelativeFilename") or "")
+    requested = str(item.get("file") or "")
+    digest = str(sources[0].get("FileMD5") or "").lower()
+    if (path.rsplit("/", 1)[-1] != item.get("asset_name")
+            or not os.path.isabs(imported) or not os.path.isabs(requested)
+            or os.path.normcase(os.path.normpath(imported)) != os.path.normcase(os.path.normpath(requested))
+            or not re.fullmatch(r"[0-9a-f]{32}", digest) or digest == "0" * 32):
+        raise RuntimeError(f"BAT source texture mismatch: {path} ({imported!r} vs {requested!r})")
+    return {"package": path, "source_file": imported, "imported_md5": digest,
+            "library_md5": _file_md5(requested)}
+
+
+def _bat_global_tint_matches(mi, tint):
+    # The master owns the global vector. A layer-local value or a default of the
+    # same color is not evidence that the authored override reached this MI.
+    values = [v.get_editor_property("parameter_value")
+              for v in mi.get_editor_property("vector_parameter_values")
+              if _texture_parameter_binding(v) == ("Albedo Tint", "GLOBAL_PARAMETER", -1)]
+    if len(values) != 1:
+        return False
+    effective = unreal.MaterialEditingLibrary.get_material_instance_vector_parameter_value(mi, "Albedo Tint")
+    for color in (values[0], effective):
+        channels = color if isinstance(color, (tuple, list)) else [getattr(color, c) for c in "rgba"]
+        if len(channels) != 4 or not all(abs(a - b) <= 1e-6 for a, b in zip(channels, tint)):
+            return False
+    return True
+
+
+def apply_layerblend_tint_variant(entry, *, inherit_imported_textures=None, report=None):
+    """Apply a BAT tint to the MI. Only explicit inheritance accepts changed source bytes."""
+    if inherit_imported_textures is None:
+        inherit_imported_textures = entry.get("inherit_imported_textures", False)
+    if type(inherit_imported_textures) is not bool:
+        raise ValueError("inherit_imported_textures must be a boolean")
+    if report is None:
+        report = {}
+    preset = _master_preset({}, entry)
+    source = str(entry.get("tiling_parent_material") or "")
+    name = str(entry.get("name") or "")
+    layer = entry.get("material_layer") or {}
+    tint = (layer.get("vector_parameters") or {}).get("Albedo Tint")
+    if (preset["key"] != "layer" or entry.get("translucent")
+            or not re.fullmatch(r"M_LayerBlend_[A-Za-z0-9_]+_[0-9]{2}", source)
+            or not re.fullmatch(re.escape(source) + r"_(?!00)[0-9]{2}", name)
+            or _entry_target_material_path(entry) or _entry_instance_profile(entry)
+            or not _entry_manages_existing_material_instance(entry)
+            or not isinstance(tint, (list, tuple)) or len(tint) != 4
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in tint)):
+        raise ValueError(f"Invalid LayerBlend tint variant: {name}")
+
+    def package(asset):
+        return asset.get_path_name().split(".", 1)[0] if asset else ""
+
+    def paths(material):
+        base = _material_instance_base_name(material)
+        return f"{preset['mi_folder']}/MI_{base}", _layer_instance_path(base, preset, {})
+
+    source_mi, source_layer = paths(source)
+    mi_path, layer_path = paths(name)
+    if layer.get("instance_path") != layer_path or layer.get("parent") != preset["layer_parent"]:
+        raise ValueError(f"Unexpected BAT variant layer path: {name}")
+    helper = unreal.CodexMaterialToolsLibrary
+    original = _load_exact_material_instance(source_mi)
+    original_layer = unreal.load_asset(source_layer)
+    if (package(original) != source_mi or package(original_layer) != source_layer
+            or package(original.get_editor_property("parent")) != preset["master"]
+            or package(original_layer.get_editor_property("parent")) != preset["layer_parent"]
+            or not _material_instance_background_matches(helper, original, original_layer)):
+        raise RuntimeError(f"BAT source layer mismatch: {source_mi}")
+
+    # Do not route a tint edit through _import_texture: that path can reconfigure
+    # or replace even an existing shared Texture2D. Verify the actual MYI bindings.
+    maps = _bat_layer_maps(original_layer)
+    declarations = _entry_layers(entry, preset)
+    if (len(declarations) != 1 or declarations[0]["index"] != 0
+            or set(maps) != {"Albedo", "Extra", "Normal", "Height"}
+            or len(declarations[0]["textures"]) != len(maps)
+            or {item["param"] for item in declarations[0]["textures"]} != set(maps)):
+        raise RuntimeError(f"BAT source map roles mismatch: {source_layer}")
+    textures = {item["param"]: _bat_texture_record(maps[item["param"]], item)
+                for item in declarations[0]["textures"]}
+    mismatches = [role for role, row in textures.items() if row["imported_md5"] != row["library_md5"]]
+    report.update(mi=mi_path, myi=layer_path, textures=textures, md5_mismatches=mismatches,
+                  inherit_imported_textures=inherit_imported_textures, tint=list(tint), changed=False)
+    if mismatches and not inherit_imported_textures:
+        raise RuntimeError(f"BAT source texture MD5 mismatch: {source_layer} {mismatches}")
+    for role in mismatches:
+        _log(f"  BAT inheriting imported {role}: {json.dumps(textures[role], ensure_ascii=False)}")
+
+    targets = {}
+    for path, parent in ((mi_path, preset["master"]), (layer_path, preset["layer_parent"])):
+        if unreal.EditorAssetLibrary.does_asset_exist(path):
+            asset = unreal.load_asset(path)
+            if package(asset) != path or package(asset.get_editor_property("parent")) != parent:
+                raise RuntimeError(f"Unexpected BAT target or redirect: {path}")
+            targets[path] = asset
+    target = targets.get(layer_path)
+    layer_ready = target is not None and _bat_layer_maps(target) == maps
+    mi = targets.get(mi_path)
+    if (layer_ready and mi is not None and _material_instance_background_matches(helper, mi, target)
+            and _bat_global_tint_matches(mi, tint)):
+        return mi
+    _checkout_material_assets_if_needed((mi_path,) if layer_ready else (mi_path, layer_path))
+    mi, _, _, _ = _load_or_copy_target_material(
+        unreal.AssetToolsHelpers.get_asset_tools(), mi_path, source_mi,
+        create_if_missing=_entry_create_if_missing(entry, preset),
+    )
+    if package(mi) != mi_path:
+        raise RuntimeError(f"BAT material copy failed: {mi_path}")
+
+    if not layer_ready:
+        ok, errors, layer_report = _call_create_or_update_layer_instance(
+            helper, preset["layer_parent"], layer_path, maps,
+        )
+        if not ok or errors:
+            raise RuntimeError(f"BAT layer update failed: {layer_path} {errors}")
+        if layer_report.get("created"):
+            _mark_new_asset_for_add(layer_path, "material layer instance")
+        target = unreal.load_asset(layer_path)
+        if (package(target) != layer_path or package(target.get_editor_property("parent")) != preset["layer_parent"]
+                or _bat_layer_maps(target) != maps):
+            raise RuntimeError(f"BAT target layer verification failed: {layer_path}")
+    if not _material_instance_background_matches(helper, mi, target):
+        ok, errors = _call_set_material_instance_background_layer(helper, mi, target)
+        if not ok or errors or not _material_instance_background_matches(helper, mi, target):
+            raise RuntimeError(f"BAT material background update failed: {mi_path} {errors}")
+    # Blender carries this value inside the layer intent, but M_LayerBlend
+    # exposes Albedo Tint globally. MY_Mesh_UV0 only accepts the texture maps.
+    library = unreal.MaterialEditingLibrary
+    if library.set_material_instance_vector_parameter_value(mi, "Albedo Tint", _linear_color(tint)) is False:
+        raise RuntimeError(f"BAT global Albedo Tint unavailable: {mi_path}")
+    library.update_material_instance(mi)
+    if not _bat_global_tint_matches(mi, tint):
+        raise RuntimeError(f"BAT global Albedo Tint verification failed: {mi_path}")
+    if not helper.save_asset_package_without_thumbnail(mi):
+        raise RuntimeError(f"BAT material save failed: {mi_path}")
+    report["changed"] = True
+    return mi
 
 
 def _assign_material_layer_instance(
@@ -5075,6 +5333,8 @@ def _material_pipeline_mutation_paths(mesh_path: str, data: dict) -> list:
     """Resolve existing packages the current material contract may mutate."""
     paths = [mesh_path]
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # apply_layerblend_tint_variant checks out just its own MI/MYI.
         mat_name = str(entry.get("name", ""))
         if entry.get("translucent"):
             continue
@@ -5213,6 +5473,8 @@ def preflight_mesh_materials(
 
     mutable_layer_entries = []
     for entry in data.get("materials", []):
+        if entry.get("tiling_parent_material"):
+            continue  # Never normalize the shared master for a BAT tint.
         preset = _master_preset(data, entry, mesh_path)
         if preset.get("assignment") != "material_layer_instance":
             continue
@@ -5387,8 +5649,10 @@ def process_mesh(
     # (JSON 이 없으면 불투명으로 가정 → 켬. 반투명으로 판정되면 이미 켜져 있어도 끈다.)
     if ENABLE_NANITE:
         nanite_enabled = not _is_translucent(data)
-        if isinstance(mesh, unreal.StaticMesh) and _set_nanite(mesh, nanite_enabled):
-            save_mesh_asset()
+        if isinstance(mesh, unreal.StaticMesh):
+            surface = _uses_surface_nanite_defaults(data, mesh_path)
+            if _set_nanite(mesh, nanite_enabled, None, None, None, surface):
+                save_mesh_asset()
         elif _is_skeletal_mesh(mesh):
             if _set_skeletal_material_nanite(mesh, data, mesh_path):
                 save_mesh_asset()
@@ -5447,6 +5711,15 @@ def process_mesh(
                     "belongs to another material -> skip"
                 )
                 continue
+
+        if entry.get("tiling_parent_material"):
+            assigned = apply_layerblend_tint_variant(entry)
+            if _is_skeletal_mesh(mesh):
+                skeletal_slot_assignments[slot_index] = (slot_name, assigned)
+            claimed_slots.add(slot_index)
+            if _assign_slot(mesh, slot_index, assigned, slot_name):
+                changed = True
+            continue
 
         # Explicit artist-owned assignments can reference a base Material as
         # well as an MI. Never reparent, initialize or synchronize either.

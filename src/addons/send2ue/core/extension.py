@@ -58,7 +58,19 @@ def run_extension_tasks(name_space):
 
     :param str name_space: The name space of the task to run.
     """
-    for attribute in dir(bpy.context.scene.send2ue.extensions):
+    extensions = bpy.context.scene.send2ue.extensions
+    attributes = list(dir(extensions))
+    if (name_space == ExtensionTasks.POST_IMPORT.value
+            and 'hair_guide_cloth' in attributes and 'material_pipeline' in attributes):
+        window = bpy.context.window_manager.send2ue
+        asset = window.asset_data.get(window.asset_id) or {}
+        if asset.get('_hair_guide_cloth', {}).get('role') == 'render':
+            # Guide Cloth reads SkeletalMesh material slots while building its
+            # render patterns. Resolve artist-owned material references first.
+            attributes.remove('material_pipeline')
+            attributes.insert(attributes.index('hair_guide_cloth'), 'material_pipeline')
+
+    for attribute in attributes:
         task = getattr(getattr(bpy.context.scene.send2ue.extensions, attribute, object), name_space, None)
         if task:
             args = []

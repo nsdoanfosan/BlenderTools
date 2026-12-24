@@ -204,22 +204,17 @@ class BaseRPCServer:
             if path not in sys.path:
                 sys.path.append(path)
 
-        # run the function code
-        exec(code)
-        callable_instance = locals().copy().get(callable_name)
+        # Python 3.13 gives exec() and locals() independent function-local
+        # snapshots. Read the definition from this request's namespace.
+        definitions = {}
+        exec(code, globals(), definitions)
+        callable_instance = definitions.get(callable_name)
+        if not callable(callable_instance):
+            raise ValueError(f'RPC source did not define a callable named "{callable_name}"')
 
-        # grab it from the locals and register it with the server
-        if callable_instance:
-            if self.is_thread:
-                self.server.register_function(
-                    self.thread_safe_call(callable_instance),
-                    callable_name
-                )
-            else:
-                self.server.register_function(
-                    callable_instance,
-                    callable_name
-                )
+        if self.is_thread:
+            callable_instance = self.thread_safe_call(callable_instance)
+        self.server.register_function(callable_instance, callable_name)
         return f'The function "{callable_name}" has been successfully registered with the server!'
 
 

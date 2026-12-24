@@ -10,7 +10,7 @@ repo = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(repo / 'src/addons'))
 assert bpy.app.background
 assert addon_utils.enable('send2ue', default_set=False)
-from send2ue.core import hair_guide_cloth as cloth, hair_tool_export as hair
+from send2ue.core import hair_arrays, hair_guide_cloth as cloth, hair_tool_export as hair
 
 
 def passthrough(name):
@@ -46,7 +46,8 @@ assert not cloth.state()['diagnostics']
 ordinary_render = hair._join_objects(first[0])
 before_finish = set(bpy.data.objects)
 cloth.finish_asset(ordinary_render, [first[1]], 'RenderOnly', None, bpy.context.scene.collection, state)
-render_only_packet = cloth.state()['packages'][ordinary_render[cloth.PACKAGE_PROPERTY]]['packet']
+render_only_packet = json.loads(hair_arrays.json_text(
+    cloth.state()['packages'][ordinary_render[cloth.PACKAGE_PROPERTY]]['packet']))
 assert set(bpy.data.objects) == before_finish
 assert render_only_packet['version'] == 2 and not render_only_packet['simulation_enabled']
 assert render_only_packet['meshes']['render']['render_only_vertex_indices'] == list(range(4))
@@ -96,7 +97,7 @@ cloth.finish_asset(static_render, [static_captures[0][1]], 'WhollyStaticGuide', 
                    bpy.context.scene.collection, state)
 wholly_static_packet = cloth.state()['packages'][static_render[cloth.PACKAGE_PROPERTY]]['packet']
 assert not wholly_static_packet['simulation_enabled']
-assert not wholly_static_packet['meshes']['sim']['vertices']
+assert not len(wholly_static_packet['meshes']['sim']['vertices'])
 assert set(bpy.data.objects) == objects_before_static_finish
 assert wholly_static_packet['render_only_sources'][0]['status'] == 'guide_weights_all_zero'
 # One positive tip retains the entire guide and requires real ownership.
